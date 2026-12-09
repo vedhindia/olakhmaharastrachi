@@ -5,6 +5,7 @@ const { Order, Cart, CartItem, Product, OrderItem, Coupon, User, Wholesaler, Shi
 const sequelize = require('../config/database');
 const { Op } = require('sequelize');
 const { createBorzoDeliveryOrder, calculateBorzoOrder } = require('../utils/borzoService');
+const { validateWholesalerLimits } = require('../utils/wholesalerLimits');
 const {
   buildInvoicePdfBuffer,
   buildPublicOrderId: buildPublicOrderIdFromOrderController,
@@ -457,6 +458,24 @@ exports.createRazorpayOrder = async (req, res) => {
       return res.status(400).json({ message: 'Cart is empty' });
     }
 
+    // Wholesaler minimum order rules (per-line MOQ + global minimum order value).
+    // Checked BEFORE any stock reservation so a rejected order changes nothing.
+    const wholesalerLimit = validateWholesalerLimits({
+      userType,
+      lines: cart.items.map((item) => ({
+        product: item.product,
+        variant: item.variant || null,
+        quantity: item.quantity,
+        price: item.price,
+        name: item.product ? item.product.name : 'product',
+        variantName: item.variant_name || (item.variant ? item.variant.variant_value : null),
+      })),
+    });
+    if (!wholesalerLimit.ok) {
+      await t.rollback();
+      return res.status(400).json({ message: wholesalerLimit.message, code: wholesalerLimit.code });
+    }
+
     // 2. Calculate Total & Validate Stock
     let totalAmount = 0;
     const orderItemsData = [];
@@ -731,7 +750,7 @@ exports.createRazorpayOrderInstant = async (req, res) => {
             message: `Insufficient stock for ${pv.variant_value}. Available: ${pvStock}`,
           });
       }
-      variantSnapshot = { id: pv.id, value: String(pv.variant_value || '') };
+      variantSnapshot = { id: pv.id, value: String(pv.variant_value || ''), min_order_qty: pv.min_order_qty };
     } else if (Number(product.stock) < qty) {
       await t.rollback();
       return res
@@ -764,6 +783,25 @@ exports.createRazorpayOrderInstant = async (req, res) => {
     if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
       await t.rollback();
       return res.status(400).json({ message: 'Product price is not available' });
+    }
+
+    // Wholesaler minimum order rules (per-line MOQ + global minimum order value).
+    const wholesalerLimit = validateWholesalerLimits({
+      userType,
+      lines: [
+        {
+          product,
+          variant: variantSnapshot,
+          quantity: qty,
+          price: numericPrice,
+          name: product.name,
+          variantName: variantSnapshot ? variantSnapshot.value : null,
+        },
+      ],
+    });
+    if (!wholesalerLimit.ok) {
+      await t.rollback();
+      return res.status(400).json({ message: wholesalerLimit.message, code: wholesalerLimit.code });
     }
 
     let shippingFee = 0;

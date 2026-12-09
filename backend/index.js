@@ -125,6 +125,14 @@ const initDbAndSeed = async () => {
     console.error('Error syncing ProductVariant table:', productVariantError.message);
   }
 
+  // Sync Product model specifically to add the min_order_qty column (wholesaler MOQ)
+  try {
+    await Product.sync({ alter: true });
+    console.log('Product table synced (min_order_qty column ensured).');
+  } catch (productError) {
+    console.error('Error syncing Product table:', productError.message);
+  }
+
   // Sync other models (non-destructive, no alter) to avoid User table index issues
   await sequelize.sync();
   console.log('Database synced.');

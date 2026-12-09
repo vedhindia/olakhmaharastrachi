@@ -40,6 +40,12 @@ const Product = sequelize.define('Product', {
     type: DataTypes.INTEGER,
     defaultValue: 0,
   },
+  min_order_qty: {
+    type: DataTypes.INTEGER,
+    allowNull: true,
+    defaultValue: 1,
+    comment: 'Minimum units a wholesaler must buy per order line. 1 or null = no extra minimum.',
+  },
   created_by: {
     type: DataTypes.INTEGER,
     allowNull: true,
