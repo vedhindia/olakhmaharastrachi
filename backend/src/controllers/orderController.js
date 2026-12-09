@@ -1,4 +1,4 @@
-const { Order, OrderItem, Cart, CartItem, Product, ProductImage, User, Wholesaler, Coupon, Shipment } = require('../models');
+const { Order, OrderItem, Cart, CartItem, Product, ProductImage, User, Wholesaler, Coupon, Shipment, ProductVariant } = require('../models');
 const sequelize = require('../config/database');
 const { Op } = require('sequelize');
 const nodemailer = require('nodemailer');
@@ -6,6 +6,7 @@ const PDFDocument = require('pdfkit');
 const fs = require('fs');
 const path = require('path');
 const { createBorzoDeliveryOrder, cancelBorzoOrder, calculateBorzoOrder } = require('../utils/borzoService');
+const { validateWholesalerLimits } = require('../utils/wholesalerLimits');
 
 const normalizeStoredImageUrl = (imageUrl) => {
   if (!imageUrl || typeof imageUrl !== 'string') return imageUrl;
@@ -1046,7 +1047,10 @@ exports.placeOrder = async (req, res) => {
         {
           model: CartItem,
           as: 'items',
-          include: [{ model: Product, as: 'product' }]
+          include: [
+            { model: Product, as: 'product' },
+            { model: ProductVariant, as: 'variant' },
+          ]
         }
       ],
       transaction: t
@@ -1055,6 +1059,24 @@ exports.placeOrder = async (req, res) => {
     if (!cart || !cart.items || cart.items.length === 0) {
       await t.rollback();
       return res.status(400).json({ message: 'Cart is empty' });
+    }
+
+    // Wholesaler minimum order rules (per-line MOQ + global minimum order value).
+    // Enforced here so COD cannot bypass the limit applied at the Razorpay path.
+    const wholesalerLimit = validateWholesalerLimits({
+      userType,
+      lines: cart.items.map((item) => ({
+        product: item.product,
+        variant: item.variant || null,
+        quantity: item.quantity,
+        price: item.price,
+        name: item.product ? item.product.name : 'product',
+        variantName: item.variant_name || (item.variant ? item.variant.variant_value : null),
+      })),
+    });
+    if (!wholesalerLimit.ok) {
+      await t.rollback();
+      return res.status(400).json({ message: wholesalerLimit.message, code: wholesalerLimit.code });
     }
 
     let totalAmount = 0;
@@ -1243,6 +1265,16 @@ exports.instantPurchase = async (req, res) => {
     if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
       await t.rollback();
       return res.status(400).json({ message: 'Product price is not available' });
+    }
+
+    // Wholesaler minimum order rules (per-line MOQ + global minimum order value).
+    const wholesalerLimit = validateWholesalerLimits({
+      userType,
+      lines: [{ product, variant: null, quantity: qty, price: numericPrice, name: product.name }],
+    });
+    if (!wholesalerLimit.ok) {
+      await t.rollback();
+      return res.status(400).json({ message: wholesalerLimit.message, code: wholesalerLimit.code });
     }
 
     const totalAmountRaw = numericPrice * qty;

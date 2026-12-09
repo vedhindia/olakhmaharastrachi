@@ -101,6 +101,19 @@ const resolveTierPrice = (tier, retailPrice, wholesalePrice) => {
   return 0;
 };
 
+// Minimum order quantity for the currently selected variant.
+// Variant-level wins, else product-level, else 1.
+const resolveMinOrderQty = (product, variantId) => {
+  if (product && Array.isArray(product.variants) && variantId != null) {
+    const match = product.variants.find((v) => Number(v.id) === Number(variantId));
+    const vm = match && match.min_order_qty != null ? Number(match.min_order_qty) : null;
+    if (vm != null && Number.isFinite(vm) && vm >= 1) return Math.floor(vm);
+  }
+  const pm = product && product.min_order_qty != null ? Number(product.min_order_qty) : null;
+  if (pm != null && Number.isFinite(pm) && pm >= 1) return Math.floor(pm);
+  return 1;
+};
+
 const mapApiProductToView = (product) => {
   const images = product.images || [];
   const orderedImages = [...images].sort((a, b) => {
@@ -153,6 +166,7 @@ const mapApiProductToView = (product) => {
     min_wholesaler_price,
     max_wholesaler_price,
     effective_stock,
+    min_order_qty: product.min_order_qty != null ? Number(product.min_order_qty) : null,
   };
 };
 
@@ -184,6 +198,10 @@ const ProductDetails = () => {
   const [effectivePrice, setEffectivePrice] = useState(0);
   const [effectiveStock, setEffectiveStock] = useState(0);
   const navigate = useNavigate();
+
+  // Minimum units this wholesaler must order for the selected variant (1 for retail).
+  const wholesaleMinQty =
+    product && getUserTier() === 'wholesale' ? resolveMinOrderQty(product, selectedVariantId) : 1;
 
   const getActiveVariants = (p) => {
     const list = p && Array.isArray(p.variants) ? p.variants : [];
@@ -293,7 +311,6 @@ const ProductDetails = () => {
         const viewProduct = mapApiProductToView(data);
         setProduct(viewProduct);
         setActiveImageIndex(0);
-        setQuantity(1);
         const activeVariants = getActiveVariants(viewProduct);
         if (viewProduct.variant_type !== 'none' && activeVariants.length > 0) {
           const firstVariantId = activeVariants[0].id != null ? Number(activeVariants[0].id) : null;
@@ -306,6 +323,15 @@ const ProductDetails = () => {
           const eff = computeEffectiveForVariant(viewProduct, null);
           setEffectivePrice(eff.price);
           setEffectiveStock(eff.stock);
+        }
+        // Wholesalers start at the product/variant minimum order quantity.
+        {
+          const initialVariantId =
+            viewProduct.variant_type !== 'none' && activeVariants.length > 0 && activeVariants[0].id != null
+              ? Number(activeVariants[0].id)
+              : null;
+          const initialMoq = resolveMinOrderQty(viewProduct, initialVariantId);
+          setQuantity(getUserTier() === 'wholesale' && initialMoq > 1 ? initialMoq : 1);
         }
         if (data && data.id) {
           fetchRelatedProducts(data);
@@ -465,6 +491,20 @@ const ProductDetails = () => {
       }
       return;
     }
+    if (getUserTier() === 'wholesale') {
+      const moq = resolveMinOrderQty(product, selectedVariantId);
+      const requested = Math.floor(Number(qty) || 0);
+      if (moq > 1 && requested < moq) {
+        const msg = `Minimum order quantity for this item is ${moq}.`;
+        setActionError(msg);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('app:toast', { detail: { message: msg, variant: 'danger' } }),
+          );
+        }
+        return;
+      }
+    }
     try {
       const alreadyInCart = await isProductInCart(token, productId, selectedVariantId);
       if (alreadyInCart) {
@@ -545,6 +585,20 @@ const ProductDetails = () => {
         );
       }
       return;
+    }
+    if (getUserTier() === 'wholesale') {
+      const moq = resolveMinOrderQty(product, selectedVariantId);
+      const requested = Math.floor(Number(qty) || 0);
+      if (moq > 1 && requested < moq) {
+        const msg = `Minimum order quantity for this item is ${moq}.`;
+        setActionError(msg);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('app:toast', { detail: { message: msg, variant: 'danger' } }),
+          );
+        }
+        return;
+      }
     }
     try {
       const quantityToUse = Number.isFinite(Number(qty)) && Number(qty) > 0 ? Number(qty) : 1;
@@ -740,7 +794,8 @@ const ProductDetails = () => {
                             const eff = computeEffectiveForVariant(product, variantId);
                             setEffectivePrice(eff.price);
                             setEffectiveStock(eff.stock);
-                            setQuantity(1);
+                            const moq = resolveMinOrderQty(product, variantId);
+                            setQuantity(getUserTier() === 'wholesale' && moq > 1 ? moq : 1);
                           }}
                           aria-label="Variant selector"
                         >
@@ -760,7 +815,7 @@ const ProductDetails = () => {
                         {effectiveStock > 0 ? `${effectiveStock} available` : 'Out of stock'}
                       </span>
                     </div>
-                    <div className="d-flex align-items-center gap-3 mb-4">
+                    <div className="d-flex align-items-center gap-3 mb-2">
                       <span className="small fw-semibold text-muted">
                         Quantity
                       </span>
@@ -769,7 +824,7 @@ const ProductDetails = () => {
                           type="button"
                           className="qty-btn"
                           onClick={() =>
-                            setQuantity((prev) => (prev > 1 ? prev - 1 : 1))
+                            setQuantity((prev) => (prev > wholesaleMinQty ? prev - 1 : wholesaleMinQty))
                           }
                         >
                           −
@@ -786,6 +841,11 @@ const ProductDetails = () => {
                         </button>
                       </div>
                     </div>
+                    {wholesaleMinQty > 1 && (
+                      <p className="small text-muted mb-3">
+                        Minimum order quantity for this item: <strong>{wholesaleMinQty}</strong>
+                      </p>
+                    )}
                     <div className="d-flex flex-wrap gap-3">
                       <Button
                         variant="success"

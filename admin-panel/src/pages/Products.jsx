@@ -34,6 +34,7 @@ const Products = () => {
       customer_price: '',
       wholesaler_price: '',
       stock: '',
+      min_order_qty: 1,
       category_id: ''
     }
   });
@@ -50,6 +51,7 @@ const Products = () => {
         customer_price: '',
         wholesaler_price: '',
         stock: 0,
+        min_order_qty: 1,
         status: 'active'
       }]);
     } else if (showModal && !isVariantCategory) {
@@ -63,6 +65,7 @@ const Products = () => {
       customer_price: '',
       wholesaler_price: '',
       stock: 0,
+      min_order_qty: 1,
       status: 'active'
     }]);
   };
@@ -194,6 +197,7 @@ const Products = () => {
       customer_price: product.customer_price,
       wholesaler_price: product.wholesaler_price,
       stock: product.stock ?? product.stock_quantity ?? '',
+      min_order_qty: product.min_order_qty ?? 1,
       status: product.status === 'active'
     });
 
@@ -203,6 +207,7 @@ const Products = () => {
         customer_price: v.customer_price ?? '',
         wholesaler_price: v.wholesaler_price ?? '',
         stock: v.stock ?? 0,
+        min_order_qty: v.min_order_qty ?? 1,
         status: v.status || 'active'
       })));
     } else {
@@ -232,6 +237,7 @@ const Products = () => {
     formData.append('customer_price', data.customer_price || 0);
     formData.append('wholesaler_price', data.wholesaler_price || 0);
     formData.append('stock', data.stock ?? 0);
+    formData.append('min_order_qty', data.min_order_qty ?? 1);
     formData.append('status', data.status ? 'active' : 'inactive');
 
     if (isVariantCategory && variants.length > 0) {
@@ -281,6 +287,7 @@ const Products = () => {
       customer_price: '',
       wholesaler_price: '',
       stock: '',
+      min_order_qty: 1,
       category_id: ''
     });
     setVariants([]);
@@ -570,6 +577,18 @@ const Products = () => {
                   </Col>
               </Row>
 
+              <Row>
+                  <Col md={4}>
+                      <Form.Group className="mb-3">
+                          <Form.Label>Min Order Qty (Wholesaler)</Form.Label>
+                          <Form.Control type="number" step="1" min="1" {...register('min_order_qty')} />
+                          <Form.Text className="text-muted">
+                              Minimum units a wholesaler must buy per line. Use 1 for no minimum. For variant products, the variant-level value takes priority.
+                          </Form.Text>
+                      </Form.Group>
+                  </Col>
+              </Row>
+
               <Form.Group className="mb-3">
                 <Form.Label>Main Image</Form.Label>
                 {isEditing && currentProduct && getMainImage(currentProduct) && (
@@ -639,6 +658,7 @@ const Products = () => {
                             <th style={{ minWidth: '120px' }}>Customer Price</th>
                             <th style={{ minWidth: '120px' }}>Wholesaler Price</th>
                             <th style={{ minWidth: '90px' }}>Stock</th>
+                            <th style={{ minWidth: '90px' }}>Min Qty</th>
                             <th style={{ minWidth: '90px' }}>Active</th>
                             <th style={{ width: '60px' }}></th>
                           </tr>
@@ -686,6 +706,16 @@ const Products = () => {
                                   min="0"
                                   value={v.stock}
                                   onChange={(e) => updateVariantRow(i, 'stock', e.target.value)}
+                                />
+                              </td>
+                              <td>
+                                <Form.Control
+                                  size="sm"
+                                  type="number"
+                                  step="1"
+                                  min="1"
+                                  value={v.min_order_qty ?? 1}
+                                  onChange={(e) => updateVariantRow(i, 'min_order_qty', e.target.value)}
                                 />
                               </td>
                               <td className="text-center align-middle">

@@ -1,5 +1,6 @@
 const { Cart, CartItem, Product, ProductImage, ProductVariant } = require('../models');
 const path = require('path');
+const { validateWholesalerLimits } = require('../utils/wholesalerLimits');
 
 const normalizeStoredImageUrl = (imageUrl) => {
   if (!imageUrl || typeof imageUrl !== 'string') return imageUrl;
@@ -102,6 +103,17 @@ exports.addToCart = async (req, res) => {
 
     if (stock < newQuantity) {
       return res.status(400).json({ message: 'Insufficient stock. Available: ' + stock });
+    }
+
+    // Wholesaler minimum order quantity (per-line). Min order VALUE is a
+    // cart-total rule and is only enforced at checkout.
+    const limitCheck = validateWholesalerLimits({
+      userType,
+      checkMinValue: false,
+      lines: [{ product, variant, quantity: newQuantity, price, name: product.name, variantName }],
+    });
+    if (!limitCheck.ok) {
+      return res.status(400).json({ message: limitCheck.message, code: limitCheck.code });
     }
 
     if (cartItem) {
@@ -240,6 +252,32 @@ exports.updateCartItem = async (req, res) => {
     if (quantity <= 0) {
       await cartItem.destroy();
       return res.status(200).json({ message: 'Item removed from cart' });
+    }
+
+    // Wholesaler minimum order quantity (per-line) for the updated quantity.
+    const product = await Product.findByPk(product_id);
+    let variant = null;
+    if (normalizedVariantId !== null) {
+      variant = await ProductVariant.findOne({
+        where: { id: normalizedVariantId, product_id: product_id },
+      });
+    }
+    const limitCheck = validateWholesalerLimits({
+      userType,
+      checkMinValue: false,
+      lines: [
+        {
+          product,
+          variant,
+          quantity,
+          price: cartItem.price,
+          name: product ? product.name : 'this product',
+          variantName: variant ? variant.variant_value : cartItem.variant_name,
+        },
+      ],
+    });
+    if (!limitCheck.ok) {
+      return res.status(400).json({ message: limitCheck.message, code: limitCheck.code });
     }
 
     cartItem.quantity = quantity;

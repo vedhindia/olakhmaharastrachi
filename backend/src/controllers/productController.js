@@ -2,23 +2,25 @@ const { Product, ProductImage, Category, ProductVariant } = require('../models')
 const sequelize = require('../config/database');
 const { QueryTypes } = require('sequelize');
 
-// Cache product table columns to build portable queries across differing schemas
-let productColumnsCache = null;
-const ensureProductColumns = async () => {
-  if (productColumnsCache) return productColumnsCache;
+// Cache table columns to build portable queries across differing schemas
+const columnCache = {};
+const ensureTableColumns = async (tableName) => {
+  if (columnCache[tableName]) return columnCache[tableName];
   try {
     const rows = await sequelize.query(
       `SELECT COLUMN_NAME AS name
        FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products'`,
-      { type: QueryTypes.SELECT }
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :tableName`,
+      { replacements: { tableName }, type: QueryTypes.SELECT }
     );
-    productColumnsCache = new Set(rows.map(r => r.name));
+    columnCache[tableName] = new Set(rows.map(r => r.name));
   } catch {
-    productColumnsCache = new Set(); // fallback: unknown schema
+    columnCache[tableName] = new Set(); // fallback: unknown schema
   }
-  return productColumnsCache;
+  return columnCache[tableName];
 };
+const ensureProductColumns = () => ensureTableColumns('products');
+const ensureVariantColumns = () => ensureTableColumns('product_variants');
 const { Op } = require('sequelize');
 const fs = require('fs');
 const path = require('path');
@@ -108,6 +110,11 @@ const normalizeVariant = (raw, index) => {
     const s = parseInt(raw.stock, 10);
     stock = Number.isNaN(s) ? 0 : Math.max(0, s);
   }
+  let min_order_qty = null;
+  if (raw.min_order_qty !== undefined && raw.min_order_qty !== null && raw.min_order_qty !== '') {
+    const m = parseInt(raw.min_order_qty, 10);
+    if (!Number.isNaN(m)) min_order_qty = Math.max(1, m);
+  }
   const status = (raw.status === 'true' || raw.status === true || raw.status === 'active') ? 'active' : 'inactive';
   const sort_order = typeof raw.sort_order === 'number' ? raw.sort_order : (Number.isFinite(Number(raw.sort_order)) ? Number(raw.sort_order) : index);
   const id = raw.id ? (Number.isNaN(Number(raw.id)) ? null : Number(raw.id)) : null;
@@ -118,6 +125,7 @@ const normalizeVariant = (raw, index) => {
     customer_price,
     wholesaler_price,
     stock,
+    min_order_qty,
     status,
     sort_order,
   };
@@ -136,6 +144,7 @@ const createOrReplaceVariants = async (productId, rawVariants) => {
     customer_price: v.customer_price,
     wholesaler_price: v.wholesaler_price,
     stock: v.stock,
+    min_order_qty: v.min_order_qty,
     status: v.status,
     sort_order: v.sort_order,
   }));
@@ -194,9 +203,13 @@ exports.createProduct = async (req, res) => {
     let customer_price = customer_price_raw === undefined || customer_price_raw === '' ? null : parseFloat(customer_price_raw);
     let wholesaler_price = wholesaler_price_raw === undefined || wholesaler_price_raw === '' ? null : parseFloat(wholesaler_price_raw);
     let stock = stock_raw === undefined || stock_raw === '' ? 0 : parseInt(stock_raw, 10);
+    const min_order_qty_raw = body.min_order_qty ?? body.min_order_quantity;
+    let min_order_qty = (min_order_qty_raw === undefined || min_order_qty_raw === '' || min_order_qty_raw === null) ? null : parseInt(min_order_qty_raw, 10);
     if (Number.isNaN(customer_price)) customer_price = null;
     if (Number.isNaN(wholesaler_price)) wholesaler_price = null;
     if (Number.isNaN(stock)) stock = 0;
+    if (Number.isNaN(min_order_qty)) min_order_qty = null;
+    if (min_order_qty !== null && min_order_qty < 1) min_order_qty = 1;
     const status = body.status;
 
     // Validate required fields
@@ -236,6 +249,7 @@ exports.createProduct = async (req, res) => {
         customer_price,
         wholesaler_price,
         stock,
+        min_order_qty,
         status: (status === 'true' || status === true || status === 'active') ? 'active' : 'inactive',
         created_by: req.admin ? req.admin.id : null
     });
@@ -354,6 +368,12 @@ exports.getAllProducts = async (req, res) => {
     }
     const whereSql = `WHERE ${whereParts.join(' AND ')}`;
 
+    // Portability: only reference min_order_qty when the column actually exists.
+    const cols = await ensureProductColumns();
+    const variantCols = await ensureVariantColumns();
+    const moqSelect = cols.has('min_order_qty') ? 'p.min_order_qty,' : 'NULL AS min_order_qty,';
+    const variantMoqSelect = variantCols.has('min_order_qty') ? ', min_order_qty' : ', NULL AS min_order_qty';
+
     // Total count for pagination and to preserve existing UI behavior
     const countRow = await sequelize.query(
       `
@@ -378,6 +398,7 @@ exports.getAllProducts = async (req, res) => {
         p.customer_price,
         p.wholesaler_price,
         p.stock,
+        ${moqSelect}
         p.status,
         p.created_at,
         p.updated_at,
@@ -436,7 +457,7 @@ exports.getAllProducts = async (req, res) => {
       try {
         const varRows = await sequelize.query(
           `
-          SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock, sort_order, status
+          SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock${variantMoqSelect}, sort_order, status
           FROM product_variants
           WHERE product_id IN (:ids)
           ORDER BY sort_order ASC, id ASC
@@ -453,6 +474,7 @@ exports.getAllProducts = async (req, res) => {
             customer_price: r.customer_price,
             wholesaler_price: r.wholesaler_price,
             stock: Number(r.stock ?? 0),
+            min_order_qty: r.min_order_qty != null ? Number(r.min_order_qty) : null,
             sort_order: r.sort_order ?? 0,
             status: r.status || 'active',
           });
@@ -630,7 +652,7 @@ exports.getProductById = async (req, res) => {
     }
 
     const varSql = `
-      SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock, sort_order, status, created_at, updated_at
+      SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock, min_order_qty, sort_order, status, created_at, updated_at
       FROM product_variants
       WHERE product_id = :id
       ORDER BY sort_order ASC, id ASC
@@ -649,6 +671,7 @@ exports.getProductById = async (req, res) => {
       customer_price: v.customer_price,
       wholesaler_price: v.wholesaler_price,
       stock: Number(v.stock ?? 0),
+      min_order_qty: v.min_order_qty != null ? Number(v.min_order_qty) : null,
       sort_order: v.sort_order ?? 0,
       status: v.status || 'active',
       created_at: v.created_at,
@@ -668,6 +691,7 @@ exports.getProductById = async (req, res) => {
       selling_price: r.selling_price ?? null,
       doctor_price: r.doctor_price ?? null,
       stock: r.stock ?? r.stock_quantity ?? 0,
+      min_order_qty: r.min_order_qty ?? null,
       main_image: r.main_image || null,
       status: r.status,
       createdAt: r.created_at,
@@ -704,6 +728,7 @@ exports.getAllProductsPriced = async (req, res) => {
     const userType = req.userType;
 
     const cols = await ensureProductColumns();
+    const variantCols = await ensureVariantColumns();
     const conditions = [];
     const params = {};
     if (cols.has('status')) {
@@ -784,8 +809,9 @@ exports.getAllProductsPriced = async (req, res) => {
     let variantsByProduct = {};
     if (ids.length) {
       try {
+        const vMoqSelect = variantCols.has('min_order_qty') ? ', min_order_qty' : ', NULL AS min_order_qty';
         const vSql = `
-          SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock, sort_order, status
+          SELECT id, product_id, variant_value, sku, customer_price, wholesaler_price, stock${vMoqSelect}, sort_order, status
           FROM product_variants
           WHERE product_id IN (:ids)
           ORDER BY sort_order ASC, id ASC
@@ -801,6 +827,7 @@ exports.getAllProductsPriced = async (req, res) => {
             customer_price: v.customer_price,
             wholesaler_price: v.wholesaler_price,
             stock: Number(v.stock ?? 0),
+            min_order_qty: v.min_order_qty != null ? Number(v.min_order_qty) : null,
             sort_order: v.sort_order ?? 0,
             status: v.status || 'active',
           });
@@ -845,6 +872,7 @@ exports.getAllProductsPriced = async (req, res) => {
         main_image: r.main_image || null,
         status: r.status,
         stock: r.stock ?? r.stock_quantity ?? 0,
+        min_order_qty: r.min_order_qty ?? null,
         category: r.cat_id ? { id: r.cat_id, category_name: r.category_name, slug: r.category_slug, variant_type: r.variant_type || 'none', status: r.category_status } : null,
         images,
         variants,
@@ -918,6 +946,7 @@ exports.updateProduct = async (req, res) => {
       customer_price,
       wholesaler_price,
       stock,
+      min_order_qty,
       status,
     } = body;
 
@@ -925,6 +954,14 @@ exports.updateProduct = async (req, res) => {
 
     if (typeof name !== 'undefined') updates.name = String(name).trim();
     if (typeof description !== 'undefined') updates.description = description === null ? null : String(description);
+
+    if (typeof min_order_qty !== 'undefined') {
+      const parsedMoq = min_order_qty === '' || min_order_qty === null ? null : parseInt(min_order_qty, 10);
+      if (parsedMoq !== null && (Number.isNaN(parsedMoq) || parsedMoq < 1)) {
+        return res.status(400).json({ message: 'Minimum order quantity must be a positive integer' });
+      }
+      updates.min_order_qty = parsedMoq;
+    }
 
     if (typeof status !== 'undefined') {
       updates.status = (status === 'true' || status === true || status === 'active') ? 'active' : 'inactive';
