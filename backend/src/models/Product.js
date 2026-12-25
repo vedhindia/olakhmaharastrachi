@@ -46,7 +46,6 @@ const Product = sequelize.define('Product', {
     type: DataTypes.INTEGER,
     defaultValue: 0,
   },
-
     // Shipping Details
   weight: {
     type: DataTypes.DECIMAL(10, 3),

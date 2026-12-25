@@ -41,6 +41,12 @@ const ProductVariant = sequelize.define('ProductVariant', {
     defaultValue: 0,
     comment: 'Per-variant stock. If variants exist, this is used instead of product stock.',
   },
+  min_order_qty: {
+    type: DataTypes.INTEGER,
+    allowNull: true,
+    defaultValue: 1,
+    comment: 'Minimum wholesaler units for this variant. Falls back to product-level min_order_qty when null.',
+  },
   sort_order: {
     type: DataTypes.INTEGER,
     defaultValue: 0,

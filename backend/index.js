@@ -31,6 +31,29 @@ const startHttpServer = () => {
 };
 
 
+// Ensures the single admin account exists, using credentials from .env.
+// Only creates it when missing - never overwrites a password that was set
+// later through the panel (change password / forgot password).
+const ensurePrimaryAdmin = async () => {
+  const email = String(process.env.PRIMARY_ADMIN_EMAIL || '').trim();
+  const password = String(process.env.PRIMARY_ADMIN_PASSWORD || '');
+  const name = String(process.env.PRIMARY_ADMIN_NAME || '').trim() || 'Admin';
+
+  if (!email || !password) {
+    console.log('Primary admin bootstrap skipped (PRIMARY_ADMIN_EMAIL / PRIMARY_ADMIN_PASSWORD not set).');
+    return;
+  }
+
+  const existing = await AdminUser.findOne({ where: { email } });
+  if (existing) {
+    console.log(`Primary admin already present (${email}).`);
+    return;
+  }
+
+  await AdminUser.create({ name, email, password, role: 'admin' });
+  console.log(`Primary admin created from .env (${email}).`);
+};
+
 const initDbAndSeed = async () => {
   await sequelize.authenticate();
   console.log('Database connected successfully.');
@@ -52,6 +75,13 @@ const initDbAndSeed = async () => {
     }
   } catch (minQtyError) {
     console.error('Error ensuring products.min_order_qty column:', minQtyError.message);
+  }
+
+  // Single-admin bootstrap runs in every environment (dev + production).
+  try {
+    await ensurePrimaryAdmin();
+  } catch (adminError) {
+    console.error('Primary admin bootstrap failed:', adminError.message);
   }
 
   if (process.env.NODE_ENV === 'production') {
@@ -112,6 +142,14 @@ const initDbAndSeed = async () => {
     console.log('ProductVariant table synced.');
   } catch (productVariantError) {
     console.error('Error syncing ProductVariant table:', productVariantError.message);
+  }
+
+  // Sync Product model specifically to add the min_order_qty column (wholesaler MOQ)
+  try {
+    await Product.sync({ alter: true });
+    console.log('Product table synced (min_order_qty column ensured).');
+  } catch (productError) {
+    console.error('Error syncing Product table:', productError.message);
   }
 
   // Sync other models (non-destructive, no alter) to avoid User table index issues
