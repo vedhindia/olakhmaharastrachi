@@ -11,6 +11,7 @@ const requiredVars = [
   'DB_HOST',
 ];
 
+
 if (isProduction) {
   const missingVars = requiredVars.filter(
     (name) => !process.env[name]

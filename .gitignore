@@ -42,3 +42,17 @@ backend/uploads/
 !backend/uploads/roasted-besan.jpg
 !backend/uploads/superfine-besan.jpg
 !backend/uploads/low-oil-besan.jpg
+
+
+```gitignore
+# Debug files
+.dbg/
+*.ndjson
+
+# Environment files
+.env.*
+!.env.example
+
+# Innofulfill token files
+backend/src/services/innofulfillTokens.json
+```

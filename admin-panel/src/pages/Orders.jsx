@@ -40,6 +40,7 @@ const Orders = () => {
 
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState(null);
+  const [cancellingShipmentId, setCancellingShipmentId] = useState(null);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -119,12 +120,12 @@ const Orders = () => {
       const price = resp.data?.price;
       setQuoteByOrderId((prev) => ({ ...prev, [orderId]: price }));
       if (price === null || Number.isNaN(Number(price))) {
-        toast.info('Borzo quote calculated, but price is not available in response');
+        toast.info('Innofulfill quote calculated, but price is not available in response');
       } else {
-        toast.success(`Borzo delivery quote: ₹${Number(price).toFixed(2)}`);
+        toast.success(`Innofulfill delivery quote: ₹${Number(price).toFixed(2)}`);
       }
     } catch (error) {
-      toast.error(error.response?.data?.message || 'Failed to calculate Borzo delivery quote');
+      toast.error(error.response?.data?.message || 'Failed to calculate Innofulfill delivery quote');
     } finally {
       setQuoteLoadingOrderId(null);
     }
@@ -161,44 +162,14 @@ const Orders = () => {
   };
   const formatCarrierName = (carrier) => {
     const c = String(carrier || '').trim().toUpperCase();
-    if (c === 'BORZO') return 'Borzo';
     if (c === 'DTDC') return 'DTDC';
     return carrier || 'N/A';
-  };
-  const extractBorzoTrackingUrl = (lastEvent) => {
-    if (!lastEvent) return null;
-    try {
-      const eventObj = JSON.parse(lastEvent);
-      const borzoResponse = eventObj?.borzo_response || eventObj;
-      const order = borzoResponse?.order || borzoResponse;
-      const points = order?.points || [];
-      for (const p of points) {
-        if (p?.tracking_url) return p.tracking_url;
-      }
-      return order?.tracking_url || borzoResponse?.tracking_url || null;
-    } catch {
-      return null;
-    }
   };
   const openCarrier = async (tracking, carrier, lastEvent) => {
     let url = '';
     const c = String(carrier || '').toUpperCase();
-    if (c === 'BORZO') {
-      const direct = extractBorzoTrackingUrl(lastEvent);
-      if (direct) {
-        url = direct;
-      } else {
-        try {
-          const resp = await api.get(`/shipping/admin/track/${tracking}`);
-          const fetched = extractBorzoTrackingUrl(resp.data?.last_event);
-          url = fetched || 'https://borzodelivery.com/in/track';
-          if (!fetched) {
-            toast.info('Borzo live tracking link is not available yet. Use Track to refresh once courier is assigned.');
-          }
-        } catch {
-          url = 'https://borzodelivery.com/in/track';
-        }
-      }
+    if (c === 'INNOFULFILL') {
+      url = 'https://tracking.innofulfill.com/';
     } else if (c === 'DTDC') {
       url = `https://tracking.dtdc.com/ctbs-tracking/customerInterface.tr?submitName=trackit&cnNo=${encodeURIComponent(tracking)}`;
     } else {
@@ -259,6 +230,43 @@ const Orders = () => {
     }
   };
 
+  const openLabel = async (orderId) => {
+    // Open the tab synchronously on click so the browser popup blocker allows it.
+    const newTab = window.open('', '_blank');
+    try {
+      const resp = await api.get(`/shipping/admin/${orderId}/label`, { responseType: 'blob' });
+      const blob = new Blob([resp.data], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      if (newTab) {
+        newTab.location.href = url;
+      } else {
+        // Popup was blocked: fall back to a direct file download.
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `shipping-label-${orderId}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (error) {
+      if (newTab) newTab.close();
+      let message = 'Failed to generate shipping label';
+      try {
+        const data = error.response?.data;
+        if (data instanceof Blob) {
+          const parsed = JSON.parse(await data.text());
+          if (parsed?.message) message = parsed.message;
+        } else if (data?.message) {
+          message = data.message;
+        }
+      } catch {
+        // keep default message
+      }
+      toast.error(message);
+    }
+  };
+
   const handleStatusUpdate = async (orderId, newStatus) => {
     setUpdatingStatus(true);
     try {
@@ -298,6 +306,35 @@ const Orders = () => {
       toast.error(error.response?.data?.message || 'Failed to delete order');
     } finally {
       setDeletingOrderId(null);
+    }
+  };
+
+  const handleCancelShipment = async (orderId, shipment) => {
+    if (!shipment?.id) return;
+    if (!window.confirm(`Cancel shipment ${shipment.tracking_number || shipment.id}?`)) return;
+
+    try {
+      setCancellingShipmentId(shipment.id);
+      const resp = await api.post(`/orders/admin/${orderId}/cancel-shipment`, {
+        shipment_id: shipment.id,
+      });
+      toast.success(resp.data?.message || 'Shipment cancelled successfully');
+
+      setShipments((prev) =>
+        prev.map((item) =>
+          item.id === shipment.id
+            ? {
+                ...item,
+                status: 'cancelled',
+                last_event: resp.data?.shipment?.last_event || item.last_event,
+              }
+            : item,
+        ),
+      );
+    } catch (error) {
+      toast.error(error.response?.data?.message || 'Failed to cancel shipment');
+    } finally {
+      setCancellingShipmentId(null);
     }
   };
 
@@ -664,7 +701,7 @@ const Orders = () => {
               <div className="bg-light p-3 rounded-3 mb-4 border border-light-subtle">
                 {selectedOrder && Object.prototype.hasOwnProperty.call(quoteByOrderId, selectedOrder.id) && (
                   <div className="d-flex justify-content-between align-items-center px-1 pb-3">
-                    <div className="text-muted small">Borzo delivery quote</div>
+                    <div className="text-muted small">Innofulfill delivery quote</div>
                     <div className="fw-bold">
                       {quoteByOrderId[selectedOrder.id] === null || Number.isNaN(Number(quoteByOrderId[selectedOrder.id]))
                         ? 'N/A'
@@ -704,6 +741,22 @@ const Orders = () => {
                               <Button variant="outline-secondary" size="sm" className="ms-2" onClick={() => openCarrier(s.tracking_number, s.carrier, s.last_event)}>
                                 Carrier
                               </Button>
+                              {String(s.carrier || '').toUpperCase() === 'INNOFULFILL' && !['cancelled'].includes(String(s.status || '').toLowerCase()) && (
+                                <Button variant="outline-dark" size="sm" className="ms-2" onClick={() => openLabel(selectedOrder.id)}>
+                                  Label
+                                </Button>
+                              )}
+                              {selectedOrder?.status === 'processing' && !['cancelled', 'delivered'].includes(String(s.status || '').toLowerCase()) && (
+                                <Button
+                                  variant="outline-danger"
+                                  size="sm"
+                                  className="ms-2"
+                                  disabled={cancellingShipmentId === s.id}
+                                  onClick={() => handleCancelShipment(selectedOrder.id, s)}
+                                >
+                                  Cancel Shipment
+                                </Button>
+                              )}
                             </td>
                           </tr>
                         ))}

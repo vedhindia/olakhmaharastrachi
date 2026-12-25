@@ -216,6 +216,13 @@ const Cart = () => {
     }
     setMessage('');
     setError('');
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('wholesalerToken')) {
+      const rawMin = item.product ? Number(item.product.min_order_qty) : NaN;
+      const minQty = Number.isFinite(rawMin) && rawMin > 0 ? rawMin : 12;
+      if (quantity < minQty) {
+        quantity = minQty;
+      }
+    }
     try {
       const payload = { product_id: item.product_id, quantity };
       if (item.variant_id != null) {
@@ -442,9 +449,15 @@ const Cart = () => {
                                 className="qty-btn"
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  const wholesale =
+                                    typeof localStorage !== 'undefined' &&
+                                    !!localStorage.getItem('wholesalerToken');
+                                  const rawMin = item.product ? Number(item.product.min_order_qty) : NaN;
+                                  const minQty =
+                                    wholesale && Number.isFinite(rawMin) && rawMin > 0 ? rawMin : 1;
                                   handleQuantityChange(
                                     item,
-                                    item.quantity > 1 ? item.quantity - 1 : 1
+                                    item.quantity > minQty ? item.quantity - 1 : minQty
                                   );
                                 }}
                               >

@@ -25,6 +25,18 @@ const { Op } = require('sequelize');
 const fs = require('fs');
 const path = require('path');
 
+const parseShippingMeasurement = (value) => {
+  if (value === undefined || value === null || value === '') {
+    return null;
+  }
+
+  const parsed = Number(value);
+
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : NaN;
+};
+
 const normalizeUploadPath = (filePath) => {
   if (!filePath || typeof filePath !== 'string') return filePath;
   const normalized = filePath.replace(/\\/g, '/');
@@ -199,29 +211,38 @@ exports.createProduct = async (req, res) => {
     const skuRaw = (body.sku || body.slug || '').trim(); // slug is sometimes used as sku
     const customer_price_raw = body.customer_price ?? body.mrp_price ?? body.selling_price;
     const wholesaler_price_raw = body.wholesaler_price ?? body.doctor_price;
+    const min_order_qty_raw = body.min_order_qty ?? body.minimum_order_qty;
     const stock_raw = body.stock ?? body.stock_quantity;
+    const weight = parseShippingMeasurement(body.weight);
+    const length = parseShippingMeasurement(body.length);
+    const width = parseShippingMeasurement(body.width);
+    const height = parseShippingMeasurement(body.height);
+
+    if ([weight, length, width, height].some(v => Number.isNaN(v))) {
+      return res.status(400).json({
+        message: 'Weight and dimensions must be positive numbers'
+      });
+    }
     let customer_price = customer_price_raw === undefined || customer_price_raw === '' ? null : parseFloat(customer_price_raw);
     let wholesaler_price = wholesaler_price_raw === undefined || wholesaler_price_raw === '' ? null : parseFloat(wholesaler_price_raw);
+    let min_order_qty = min_order_qty_raw === undefined || min_order_qty_raw === '' ? 12 : parseInt(min_order_qty_raw, 10);
     let stock = stock_raw === undefined || stock_raw === '' ? 0 : parseInt(stock_raw, 10);
-    const min_order_qty_raw = body.min_order_qty ?? body.min_order_quantity;
-    let min_order_qty = (min_order_qty_raw === undefined || min_order_qty_raw === '' || min_order_qty_raw === null) ? null : parseInt(min_order_qty_raw, 10);
     if (Number.isNaN(customer_price)) customer_price = null;
     if (Number.isNaN(wholesaler_price)) wholesaler_price = null;
+    if (Number.isNaN(min_order_qty) || min_order_qty < 1) min_order_qty = 12;
     if (Number.isNaN(stock)) stock = 0;
-    if (Number.isNaN(min_order_qty)) min_order_qty = null;
-    if (min_order_qty !== null && min_order_qty < 1) min_order_qty = 1;
     const status = body.status;
 
     // Validate required fields
     if (!name) {
-        return res.status(400).json({ message: 'Product name is required' });
+      return res.status(400).json({ message: 'Product name is required' });
     }
     if (!category_id) {
-        return res.status(400).json({ message: 'Category is required' });
+      return res.status(400).json({ message: 'Category is required' });
     }
     const categoryIdNum = parseInt(category_id, 10);
     if (Number.isNaN(categoryIdNum)) {
-        return res.status(400).json({ message: 'Category must be a valid number' });
+      return res.status(400).json({ message: 'Category must be a valid number' });
     }
 
     // Ensure category exists to avoid FK errors
@@ -235,23 +256,28 @@ exports.createProduct = async (req, res) => {
 
     // Proactively prevent duplicate SKU errors
     if (sku !== null) {
-        const existing = await Product.findOne({ where: { sku } });
-        if (existing) {
-            return res.status(409).json({ message: 'SKU already exists. Please use a unique SKU.' });
-        }
+      const existing = await Product.findOne({ where: { sku } });
+      if (existing) {
+        return res.status(409).json({ message: 'SKU already exists. Please use a unique SKU.' });
+      }
     }
 
     const product = await Product.create({
-        category_id: categoryIdNum,
-        name,
-        description,
-        sku,
-        customer_price,
-        wholesaler_price,
-        stock,
-        min_order_qty,
-        status: (status === 'true' || status === true || status === 'active') ? 'active' : 'inactive',
-        created_by: req.admin ? req.admin.id : null
+      category_id: categoryIdNum,
+      name,
+      description,
+      sku,
+      customer_price,
+      wholesaler_price,
+
+      min_order_qty,
+      stock,
+      weight,
+      length,
+      width,
+      height,
+      status: (status === 'true' || status === true || status === 'active') ? 'active' : 'inactive',
+      created_by: req.admin ? req.admin.id : null
     });
 
     // Handle main image (is_primary = true) - support 'main_image' or 'image'
@@ -259,16 +285,16 @@ exports.createProduct = async (req, res) => {
       (req.files && req.files['main_image'] && req.files['main_image'][0]) ||
       (req.files && req.files['image'] && req.files['image'][0]);
     if (mainFile) {
-        try {
-          await ProductImage.create({
-              product_id: product.id,
-              image_url: normalizeUploadPath(mainFile.path),
-              is_primary: true,
-              sort_order: 0
-          });
-        } catch (imgErr) {
-          console.error('Main image save failed:', imgErr);
-        }
+      try {
+        await ProductImage.create({
+          product_id: product.id,
+          image_url: normalizeUploadPath(mainFile.path),
+          is_primary: true,
+          sort_order: 0
+        });
+      } catch (imgErr) {
+        console.error('Main image save failed:', imgErr);
+      }
     }
 
     // Handle additional product images (is_primary = false)
@@ -277,19 +303,19 @@ exports.createProduct = async (req, res) => {
       (req.files && req.files['images[]']) ||
       [];
     if (extraFiles && extraFiles.length) {
-        const tasks = extraFiles.map((file, index) => (async () => {
-          try {
-            await ProductImage.create({
-              product_id: product.id,
-              image_url: normalizeUploadPath(file.path),
-              is_primary: false,
-              sort_order: index + 1
-            });
-          } catch (imgErr) {
-            console.error('Additional image save failed:', imgErr);
-          }
-        })());
-        await Promise.allSettled(tasks);
+      const tasks = extraFiles.map((file, index) => (async () => {
+        try {
+          await ProductImage.create({
+            product_id: product.id,
+            image_url: normalizeUploadPath(file.path),
+            is_primary: false,
+            sort_order: index + 1
+          });
+        } catch (imgErr) {
+          console.error('Additional image save failed:', imgErr);
+        }
+      })());
+      await Promise.allSettled(tasks);
     }
 
     // Handle product variants (from multipart form as JSON string under "variants" field)
@@ -306,10 +332,10 @@ exports.createProduct = async (req, res) => {
     // Reload product to include images + variants (best effort)
     try {
       const createdProduct = await Product.findByPk(product.id, {
-          include: [
-            { model: ProductImage, as: 'images' },
-            { model: ProductVariant, as: 'variants', order: [['sort_order', 'ASC'], ['id', 'ASC']] }
-          ]
+        include: [
+          { model: ProductImage, as: 'images' },
+          { model: ProductVariant, as: 'variants', order: [['sort_order', 'ASC'], ['id', 'ASC']] }
+        ]
       });
       const payload = createdProduct ? createdProduct.toJSON() : product;
       attachVariantsAndEffectivePricing(payload);
@@ -321,9 +347,9 @@ exports.createProduct = async (req, res) => {
   } catch (error) {
     // Cleanup uploaded files if error
     if (req.files) {
-        Object.values(req.files).flat().forEach(file => {
-             try { fs.unlinkSync(file.path); } catch(e) {}
-        });
+      Object.values(req.files).flat().forEach(file => {
+        try { fs.unlinkSync(file.path); } catch (e) { }
+      });
     }
     console.error('Error in createProduct:', error);
     if (error.name === 'SequelizeUniqueConstraintError') {
@@ -398,6 +424,10 @@ exports.getAllProducts = async (req, res) => {
         p.customer_price,
         p.wholesaler_price,
         p.stock,
+        p.weight,
+        p.length,
+        p.width,
+        p.height,
         ${moqSelect}
         p.status,
         p.created_at,
@@ -692,20 +722,27 @@ exports.getProductById = async (req, res) => {
       doctor_price: r.doctor_price ?? null,
       stock: r.stock ?? r.stock_quantity ?? 0,
       min_order_qty: r.min_order_qty ?? null,
+
+      // Shipping details
+      weight: r.weight ?? null,
+      length: r.length ?? null,
+      width: r.width ?? null,
+      height: r.height ?? null,
+
       main_image: r.main_image || null,
       status: r.status,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
       category: r.cat_id
         ? {
-            id: r.cat_id,
-            category_name: r.category_name,
-            slug: r.category_slug,
-            variant_type: r.variant_type || 'none',
-            status: r.category_status,
-            createdAt: r.category_created_at,
-            updatedAt: r.category_updated_at,
-          }
+          id: r.cat_id,
+          category_name: r.category_name,
+          slug: r.category_slug,
+          variant_type: r.variant_type || 'none',
+          status: r.category_status,
+          createdAt: r.category_created_at,
+          updatedAt: r.category_updated_at,
+        }
         : null,
       images,
       variants,
@@ -866,13 +903,18 @@ exports.getAllProductsPriced = async (req, res) => {
         product_name: r.product_name || r.name || '',
         customer_price: r.customer_price ?? r.mrp_price ?? r.selling_price ?? null,
         wholesaler_price: r.wholesaler_price ?? r.doctor_price ?? null,
+        min_order_qty: r.min_order_qty ?? null,
         mrp_price: r.mrp_price ?? null,
         selling_price: r.selling_price ?? null,
         doctor_price: r.doctor_price ?? null,
         main_image: r.main_image || null,
         status: r.status,
         stock: r.stock ?? r.stock_quantity ?? 0,
-        min_order_qty: r.min_order_qty ?? null,
+        // Shipping details
+        weight: r.weight ?? null,
+        length: r.length ?? null,
+        width: r.width ?? null,
+        height: r.height ?? null,
         category: r.cat_id ? { id: r.cat_id, category_name: r.category_name, slug: r.category_slug, variant_type: r.variant_type || 'none', status: r.category_status } : null,
         images,
         variants,
@@ -945,8 +987,12 @@ exports.updateProduct = async (req, res) => {
       sku,
       customer_price,
       wholesaler_price,
-      stock,
       min_order_qty,
+      stock,
+      weight,
+      length,
+      width,
+      height,
       status,
     } = body;
 
@@ -954,14 +1000,6 @@ exports.updateProduct = async (req, res) => {
 
     if (typeof name !== 'undefined') updates.name = String(name).trim();
     if (typeof description !== 'undefined') updates.description = description === null ? null : String(description);
-
-    if (typeof min_order_qty !== 'undefined') {
-      const parsedMoq = min_order_qty === '' || min_order_qty === null ? null : parseInt(min_order_qty, 10);
-      if (parsedMoq !== null && (Number.isNaN(parsedMoq) || parsedMoq < 1)) {
-        return res.status(400).json({ message: 'Minimum order quantity must be a positive integer' });
-      }
-      updates.min_order_qty = parsedMoq;
-    }
 
     if (typeof status !== 'undefined') {
       updates.status = (status === 'true' || status === true || status === 'active') ? 'active' : 'inactive';
@@ -991,6 +1029,14 @@ exports.updateProduct = async (req, res) => {
       updates.wholesaler_price = parsed;
     }
 
+    if (typeof min_order_qty !== 'undefined') {
+      const parsed = min_order_qty === '' || min_order_qty === null ? 12 : parseInt(min_order_qty, 10);
+      if (Number.isNaN(parsed) || parsed < 1) {
+        return res.status(400).json({ message: 'Minimum order quantity must be a positive number' });
+      }
+      updates.min_order_qty = parsed;
+    }
+
     if (typeof sku !== 'undefined') {
       const skuTrimmed = sku === null ? null : String(sku).trim();
       const skuNormalized = skuTrimmed === '' ? null : skuTrimmed;
@@ -1013,47 +1059,64 @@ exports.updateProduct = async (req, res) => {
         return res.status(400).json({ message: 'Selected category does not exist' });
       }
       updates.category_id = categoryIdNum;
+
     }
+    // Update shipping weight and dimensions
+    for (const field of ['weight', 'length', 'width', 'height']) {
+      if (typeof body[field] !== 'undefined') {
+        const parsed = parseShippingMeasurement(body[field]);
+
+        if (Number.isNaN(parsed)) {
+          return res.status(400).json({
+            message: `${field} must be a positive number`
+          });
+        }
+
+        updates[field] = parsed;
+      }
+    }
+
+
 
     // Handle Main Image Update
     if (req.files && req.files['main_image'] && req.files['main_image'][0]) {
-        // Find old primary image
-        const oldPrimary = await ProductImage.findOne({ 
-            where: { product_id: product.id, is_primary: true } 
-        });
+      // Find old primary image
+      const oldPrimary = await ProductImage.findOne({
+        where: { product_id: product.id, is_primary: true }
+      });
 
-        if (oldPrimary) {
-            // Delete old file
-            safeUnlinkImage(oldPrimary.image_url);
-            // Delete old record
-            await oldPrimary.destroy();
-        }
+      if (oldPrimary) {
+        // Delete old file
+        safeUnlinkImage(oldPrimary.image_url);
+        // Delete old record
+        await oldPrimary.destroy();
+      }
 
-        // Create new primary image
-        await ProductImage.create({
-            product_id: product.id,
-            image_url: normalizeUploadPath(req.files['main_image'][0].path),
-            is_primary: true,
-            sort_order: 0
-        });
+      // Create new primary image
+      await ProductImage.create({
+        product_id: product.id,
+        image_url: normalizeUploadPath(req.files['main_image'][0].path),
+        is_primary: true,
+        sort_order: 0
+      });
     }
 
     await product.update(updates);
 
     // Handle New Additional Images
     if (req.files && req.files['images']) {
-         // Get current max sort order
-         const maxSortOrder = await ProductImage.max('sort_order', { where: { product_id: product.id } }) || 0;
-         
-         const imagePromises = req.files['images'].map((file, index) => {
-            return ProductImage.create({
-                product_id: product.id,
-                image_url: normalizeUploadPath(file.path),
-                is_primary: false,
-                sort_order: maxSortOrder + index + 1
-            });
+      // Get current max sort order
+      const maxSortOrder = await ProductImage.max('sort_order', { where: { product_id: product.id } }) || 0;
+
+      const imagePromises = req.files['images'].map((file, index) => {
+        return ProductImage.create({
+          product_id: product.id,
+          image_url: normalizeUploadPath(file.path),
+          is_primary: false,
+          sort_order: maxSortOrder + index + 1
         });
-        await Promise.all(imagePromises);
+      });
+      await Promise.all(imagePromises);
     }
 
     // Handle product variants replace (if "variants" or "variants_json" JSON string is provided)
@@ -1071,10 +1134,10 @@ exports.updateProduct = async (req, res) => {
 
     // Return updated product with images + variants
     const updatedProduct = await Product.findByPk(product.id, {
-        include: [
-          { model: ProductImage, as: 'images' },
-          { model: ProductVariant, as: 'variants', order: [['sort_order', 'ASC'], ['id', 'ASC']] }
-        ]
+      include: [
+        { model: ProductImage, as: 'images' },
+        { model: ProductVariant, as: 'variants', order: [['sort_order', 'ASC'], ['id', 'ASC']] }
+      ]
     });
 
     const payload = updatedProduct ? updatedProduct.toJSON() : updatedProduct;
@@ -1099,7 +1162,7 @@ exports.updateProduct = async (req, res) => {
 exports.deleteProduct = async (req, res) => {
   try {
     const product = await Product.findByPk(req.params.id, {
-        include: [{ model: ProductImage, as: 'images' }]
+      include: [{ model: ProductImage, as: 'images' }]
     });
 
     if (!product) {
@@ -1108,14 +1171,14 @@ exports.deleteProduct = async (req, res) => {
 
     // Delete associated images
     if (product.images && product.images.length > 0) {
-        product.images.forEach(img => {
-            safeUnlinkImage(img.image_url);
-        });
+      product.images.forEach(img => {
+        safeUnlinkImage(img.image_url);
+      });
     }
 
     // Manually delete images from DB (though cascade delete might work if set up, manual is safer here)
     await ProductImage.destroy({ where: { product_id: product.id } });
-    
+
     await product.destroy();
     res.json({ message: 'Product deleted successfully' });
   } catch (error) {
@@ -1134,7 +1197,7 @@ exports.deleteProductImage = async (req, res) => {
 
     // Delete file from filesystem
     if (image.image_url) {
-        safeUnlinkImage(image.image_url);
+      safeUnlinkImage(image.image_url);
     }
 
     await image.destroy();

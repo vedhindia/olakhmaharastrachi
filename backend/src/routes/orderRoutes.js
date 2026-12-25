@@ -253,6 +253,7 @@ router.get('/admin/all', authMiddleware, orderController.getAllOrders);
  *         description: Admin access required
  */
 router.put('/admin/:id/status', authMiddleware, orderController.updateOrderStatus);
+router.post('/admin/:id/cancel-shipment', authMiddleware, orderController.cancelShipmentAdmin);
 router.delete('/admin/:id', authMiddleware, orderController.deleteOrderAdmin);
 router.get('/admin/:id/invoice', authMiddleware, orderController.getOrderInvoice);
 

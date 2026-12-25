@@ -356,6 +356,22 @@ const Orders = () => {
   };
 
   const handleCancelOrder = async (orderId) => {
+    const currentOrder =
+      (selectedOrder && selectedOrder.id === orderId ? selectedOrder : null) ||
+      orders.find((order) => order.id === orderId) ||
+      null;
+    const currentStatus = String(currentOrder?.status || '').toLowerCase();
+
+    if (currentStatus === 'shipped') {
+      const message = 'After shipment, this order cannot be cancelled.';
+      setActionMessage('');
+      setActionError(message);
+      if (typeof window !== 'undefined') {
+        window.alert(message);
+      }
+      return;
+    }
+
     const token = getAuthToken();
     if (!token) {
       setActionError('Please login again to manage your orders.');
@@ -547,8 +563,8 @@ const Orders = () => {
                       Order History
                     </button>
                   </div>
-                  {actionMessage && <span className="text-success small">{actionMessage}</span>}
-                  {actionError && <span className="text-danger small">{actionError}</span>}
+                  {!showDetails && actionMessage && <span className="text-success small">{actionMessage}</span>}
+                  {!showDetails && actionError && <span className="text-danger small">{actionError}</span>}
                 </Col>
               </Row>
               <Row>
@@ -755,6 +771,8 @@ const Orders = () => {
           </Modal.Title>
         </Modal.Header>
         <Modal.Body>
+          {actionMessage && <Alert variant="success" className="py-2 mb-3">{actionMessage}</Alert>}
+          {actionError && <Alert variant="danger" className="py-2 mb-3">{actionError}</Alert>}
           {selectedOrder && (
             <>
               {detailsLoading && (
@@ -829,7 +847,7 @@ const Orders = () => {
                         <div>
                           <div className="text-muted small">Courier</div>
                           <div className="fw-semibold text-uppercase">
-                            {selectedOrder.shipments[0].carrier || 'BORZO'}
+                            {selectedOrder.shipments[0].carrier || 'INNOFULFILL'}
                           </div>
                         </div>
                         <div>

@@ -1,89 +1,243 @@
-const { Shipment, Order, User, Wholesaler } = require('../models');
 const {
-  createBorzoDeliveryOrder,
-  calculateBorzoOrder,
-  fetchBorzoOrder,
-  mapBorzoStatusToShipmentStatus,
-} = require('../utils/borzoService');
+  calculateEcommRates,
+  createInnofulfillOrder,
+  trackInnofulfillShipmentByAwb,
+  getInnofulfillOrderDetails,
+  generateInnofulfillShippingLabel,
+  buildInnofulfillCreateOrderPayload,
+  extractInnofulfillCreateOrderResult,
+  mapInnofulfillStatusToShipmentStatus,
+} = require('../services/innofulfillService');
+const { Cart, CartItem, Product, OrderItem } = require('../models');
 
-const extractBorzoStatus = (data) =>
-  data?.order?.status ??
-  data?.order?.delivery?.status ??
-  data?.delivery?.status ??
-  data?.status ??
-  null;
+const { Shipment, Order, User, Wholesaler } = require('../models');
 
-const parseNonNegativeNumber = (value) => {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return n < 0 ? 0 : n;
+const parseShipmentLastEvent = (shipment) => {
+  try {
+    return shipment?.last_event ? JSON.parse(shipment.last_event) : {};
+  } catch (error) {
+    return {};
+  }
 };
 
-const getShippingMargin = () => {
-  const percent = parseNonNegativeNumber(process.env.BORZO_SHIPPING_MARGIN_PERCENT);
-  const flat = parseNonNegativeNumber(process.env.BORZO_SHIPPING_MARGIN_FLAT);
-  return { percent, flat };
+const parseLocalOrderIdFromReference = (referenceValue) => {
+  const raw = String(referenceValue || '').trim();
+  const match = raw.match(/^ORDER-(\d+)$/i);
+  if (!match) return null;
+  return Number(match[1]);
 };
+
+const syncOrderStatusFromShipment = async (shipment) => {
+  const order = await Order.findByPk(shipment.order_id);
+  if (!order) return;
+
+  if (shipment.status === 'delivered') order.status = 'delivered';
+  else if (shipment.status === 'cancelled') order.status = 'cancelled';
+  else if (order.status !== 'shipped' && order.status !== 'delivered') order.status = 'shipped';
+
+  await order.save();
+};
+
+const refreshInnofulfillShipmentState = async (shipment) => {
+  const lastEvent = parseShipmentLastEvent(shipment);
+  const trackingData = await trackInnofulfillShipmentByAwb(shipment.tracking_number);
+  const orderIdentifier =
+    lastEvent?.courier_order_id ||
+    trackingData?.orderInformation?.orderId ||
+    null;
+  const orderDetails = orderIdentifier
+    ? await getInnofulfillOrderDetails(orderIdentifier)
+    : null;
+
+  const trackingStatuses = Array.isArray(trackingData?.statuses) ? trackingData.statuses : [];
+  const latestTrackingStatus = trackingStatuses.length > 0 ? trackingStatuses[trackingStatuses.length - 1] : null;
+  const orderData = orderDetails?.data || null;
+  const firstShipment = Array.isArray(orderData?.shipments) ? orderData.shipments[0] || null : null;
+  const mappedStatus = mapInnofulfillStatusToShipmentStatus(
+    latestTrackingStatus?.status ||
+    latestTrackingStatus?.provider_status ||
+    firstShipment?.shipmentStatus ||
+    orderData?.orderStatus ||
+    trackingData?.orderInformation?.currentShipmentPhase
+  );
+
+  shipment.status = mappedStatus;
+  shipment.last_event = JSON.stringify({
+    action: 'tracking-sync',
+    courier_order_id: orderIdentifier,
+    fetched_at: new Date().toISOString(),
+    innofulfill_tracking: trackingData,
+    innofulfill_order: orderDetails || null,
+  });
+  await shipment.save();
+  await syncOrderStatusFromShipment(shipment);
+
+  return {
+    shipment,
+    trackingData,
+    orderDetails,
+  };
+};
+
 
 exports.quoteForCheckout = async (req, res) => {
   try {
-    const shipping_address = String(req.body?.shipping_address || '').trim();
+    const shipping_address = String(
+      req.body?.shipping_address || ''
+    ).trim();
+
+    const toPincode = String(
+      req.body?.pincode || ''
+    ).trim();
+    const paymentMethod = String(
+      req.body?.payment_method || ''
+    ).trim().toLowerCase();
+    const fromPincode = Number(process.env.INNOFULFILL_WAREHOUSE_PINCODE);
+
     if (!shipping_address) {
-      return res.status(400).json({ message: 'shipping_address is required' });
+      return res.status(400).json({
+        message: 'Shipping address is required'
+      });
     }
 
-    const dropoffPhone = req.body?.phone || req.body?.billing_phone || req.user?.phone || null;
-    if (!dropoffPhone) {
-      return res.status(400).json({ message: 'Phone number is required to calculate shipping' });
+    if (!/^\d{6}$/.test(toPincode)) {
+      return res.status(400).json({
+        message: 'Valid 6-digit delivery pincode is required'
+      });
     }
 
-    const dropoffName =
-      req.body?.name ||
-      req.user?.business_name ||
-      req.user?.name ||
-      null;
+    if (!Number.isInteger(fromPincode) || !/^\d{6}$/.test(String(fromPincode))) {
+      return res.status(500).json({
+        message: 'Valid Innofulfill warehouse pincode is missing in server configuration'
+      });
+    }
 
-    const quote = await calculateBorzoOrder({
-      orderId: null,
-      dropoff: {
-        address: shipping_address,
-        name: dropoffName,
-        phone: dropoffPhone,
-      },
-      matter: 'Ashoka checkout quote',
+    // Find logged-in user's cart
+    const cartWhere = req.userType === 'wholesaler'
+      ? { wholesaler_id: req.user.id }
+      : { customer_id: req.user.id };
+
+    const cart = await Cart.findOne({
+      where: cartWhere
     });
 
-    const basePrice = parseNonNegativeNumber(quote.price);
-    const { percent, flat } = getShippingMargin();
-    const marginAmount = basePrice * (percent / 100) + flat;
-    const shippingFee = Math.max(0, basePrice + marginAmount);
+    if (!cart) {
+      return res.status(400).json({
+        message: 'Cart not found'
+      });
+    }
 
-    res.status(200).json({
-      shipping_fee: Number(shippingFee.toFixed(2)),
-      base_price: Number(basePrice.toFixed(2)),
-      margin: {
-        percent: Number(percent.toFixed(2)),
-        flat: Number(flat.toFixed(2)),
-        amount: Number(marginAmount.toFixed(2)),
-      },
-      raw: quote.raw,
+    // Fetch cart items
+    const cartItems = await CartItem.findAll({
+      where: { cart_id: cart.id }
     });
+
+    if (!cartItems.length) {
+      return res.status(400).json({
+        message: 'Your cart is empty'
+      });
+    }
+
+    let totalWeight = 0;
+    let maxLength = 0;
+    let maxWidth = 0;
+    let maxHeight = 0;
+
+    // Fetch product shipping measurements
+    for (const item of cartItems) {
+      const product = await Product.findByPk(item.product_id);
+
+      if (!product) {
+        return res.status(400).json({
+          message: `Product not found: ${item.product_id}`
+        });
+      }
+
+      const weight = Number(product.weight);
+      const length = Number(product.length);
+      const width = Number(product.width);
+      const height = Number(product.height);
+      const quantity = Number(item.quantity);
+
+      if (
+        !Number.isFinite(weight) || weight <= 0 ||
+        !Number.isFinite(length) || length <= 0 ||
+        !Number.isFinite(width) || width <= 0 ||
+        !Number.isFinite(height) || height <= 0 ||
+        !Number.isInteger(quantity) || quantity < 1
+      ) {
+        return res.status(400).json({
+          message: `Valid shipping measurements are missing for product: ${product.name || product.id}`
+        });
+      }
+
+      totalWeight += weight * quantity;
+
+      maxLength = Math.max(maxLength, length);
+      maxWidth = Math.max(maxWidth, width);
+      maxHeight = Math.max(maxHeight, height);
+    }
+
+    // Innofulfill ECOMM rate calculation
+    const payload = {
+      fromPincode,
+      toPincode: Number(toPincode),
+      serviceType: 'ECOMM',
+      productType: 'ECOMM',
+      weight: Number(totalWeight.toFixed(3)),
+      length: Number(maxLength.toFixed(2)),
+      height: Number(maxHeight.toFixed(2)),
+      width: Number(maxWidth.toFixed(2)),
+      includeDefaultCharges: true,
+      userOptions: {
+        insurance: {
+          enabled: false,
+          amount: 0
+        },
+        cod: paymentMethod === 'cod'
+      },
+      filters: {
+        delivery_mode: 'SURFACE'
+      }
+    };
+
+    const response = await calculateEcommRates(payload);
+
+    if (
+      response?.status !== 'success' ||
+      !Number.isFinite(Number(response?.data?.calculation?.totalAmount))
+    ) {
+      return res.status(502).json({
+        message: 'Unable to calculate Innofulfill shipping rate',
+        raw: response
+      });
+    }
+
+    const shippingFee = Number(
+      Number(response.data.calculation.totalAmount).toFixed(2)
+    );
+
+    return res.status(200).json({
+      shipping_fee: shippingFee,
+      base_price: Number(
+        response.data.calculation.baseAmount || 0
+      ),
+      total_weight: payload.weight,
+      dimensions: {
+        length: payload.length,
+        width: payload.width,
+        height: payload.height
+      },
+      carrier: 'INNOFULFILL',
+      raw: response
+    });
+
   } catch (error) {
-    const details = error?.details?.data || null;
-    const borzoErrors = Array.isArray(details?.errors)
-      ? details.errors.map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
-      : null;
-    const paramErrorsRaw = details?.parameter_errors || details?.param_errors || null;
-    const paramErrors = paramErrorsRaw ? JSON.stringify(paramErrorsRaw) : '';
-    const message =
-      borzoErrors && borzoErrors.length > 0
-        ? `Borzo error: ${borzoErrors.join(', ')}${paramErrors ? ` | parameter_errors: ${paramErrors}` : ''}`
-        : error?.message || 'Server error';
-    const statusCode =
-      error?.code === 'BORZO_TOKEN_MISSING' || error?.code === 'BORZO_WAREHOUSE_ADDRESS_MISSING'
-        ? 500
-        : 400;
-    res.status(statusCode).json({ message });
+    console.error('Innofulfill Checkout Quote Error:', error.message);
+
+    return res.status(500).json({
+      message: error.message || 'Innofulfill shipping calculation failed'
+    });
   }
 };
 
@@ -92,8 +246,13 @@ exports.createShipment = async (req, res) => {
     const { orderId } = req.params;
     const order = await Order.findByPk(orderId, {
       include: [
-        { model: User, as: 'customer', attributes: ['name', 'phone'] },
-        { model: Wholesaler, as: 'wholesaler', attributes: ['name', 'business_name', 'phone'] },
+        { model: User, as: 'customer', attributes: ['name', 'phone', 'email', 'address', 'city', 'state', 'pincode'] },
+        { model: Wholesaler, as: 'wholesaler', attributes: ['name', 'business_name', 'phone', 'email', 'address', 'city', 'state', 'pincode'] },
+        {
+          model: OrderItem,
+          as: 'items',
+          include: [{ model: Product, as: 'product', attributes: ['id', 'name', 'sku', 'description', 'weight', 'length', 'width', 'height'] }],
+        },
       ],
     });
     if (!order) {
@@ -104,7 +263,7 @@ exports.createShipment = async (req, res) => {
     }
 
     const existing = await Shipment.findOne({
-      where: { order_id: order.id, carrier: 'BORZO' },
+      where: { order_id: order.id, carrier: 'INNOFULFILL' },
       order: [['created_at', 'DESC']],
     });
     if (existing?.tracking_number) {
@@ -125,48 +284,31 @@ exports.createShipment = async (req, res) => {
       order.customer?.name ||
       null;
     const customerPhone = order.wholesaler?.phone || order.customer?.phone || null;
-
-    let quote = null;
-    try {
-      quote = await calculateBorzoOrder({
-        orderId: order.id,
-        dropoff: {
-          address: String(order.shipping_address),
-          name: customerName,
-          phone: customerPhone,
-        },
-        matter: `Ashoka order #${order.id}`,
-      });
-    } catch (e) {
-      quote = null;
+    if (!customerPhone) {
+      return res.status(400).json({ message: 'Customer phone is missing' });
     }
 
-    const { courierOrderId, raw } = await createBorzoDeliveryOrder({
-      orderId: order.id,
-      dropoff: {
-        address: String(order.shipping_address),
-        name: customerName,
-        phone: customerPhone,
-      },
-      matter: `Ashoka order #${order.id}`,
+    const customer = order.wholesaler || order.customer;
+    const userType = order.wholesaler ? 'wholesaler' : 'customer';
+    const payload = buildInnofulfillCreateOrderPayload({
+      order,
+      customer,
+      userType,
+      items: order.items || [],
     });
+    const raw = await createInnofulfillOrder(payload);
+    const createResult = extractInnofulfillCreateOrderResult(raw);
 
     const shipment = await Shipment.create({
       order_id: order.id,
-      tracking_number: String(courierOrderId),
-      carrier: 'BORZO',
-      status: 'created',
+      tracking_number: createResult.trackingNumber,
+      carrier: 'INNOFULFILL',
+      status: createResult.status,
       last_event: JSON.stringify({
         action: 'create-order',
-        courier_order_id: String(courierOrderId),
+        courier_order_id: createResult.remoteOrderId || createResult.trackingNumber,
         created_at: new Date().toISOString(),
-        quote: quote
-          ? {
-              price: quote.price,
-              borzo_response: quote.raw,
-            }
-          : null,
-        borzo_response: raw,
+        innofulfill_response: raw,
       }),
     });
 
@@ -175,16 +317,44 @@ exports.createShipment = async (req, res) => {
     res.status(201).json({ tracking_number: shipment.tracking_number, status: shipment.status });
   } catch (error) {
     const details = error?.details?.data || null;
-    const borzoErrors = Array.isArray(details?.errors) ? details.errors : null;
-    const message =
-      borzoErrors && borzoErrors.length > 0
-        ? `Borzo error: ${borzoErrors.join(', ')}`
-        : error?.message || 'Server error';
-    const statusCode =
-      error?.code === 'BORZO_TOKEN_MISSING' || error?.code === 'BORZO_WAREHOUSE_ADDRESS_MISSING'
-        ? 500
-        : 400;
+    const message = details?.message || error?.message || 'Server error';
+    const statusCode = error?.details?.statusCode >= 500 ? 500 : 400;
     res.status(statusCode).json({ message });
+  }
+};
+
+exports.downloadShippingLabel = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findByPk(orderId);
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    const shipment = await Shipment.findOne({
+      where: { order_id: order.id, carrier: 'INNOFULFILL' },
+      order: [['created_at', 'DESC']],
+    });
+    if (!shipment || !shipment.tracking_number) {
+      return res.status(404).json({ message: 'No Innofulfill shipment found for this order' });
+    }
+
+    const lastEvent = parseShipmentLastEvent(shipment);
+    const innofulfillOrderId = String(lastEvent?.courier_order_id || '').trim();
+    if (!innofulfillOrderId) {
+      return res.status(400).json({ message: 'Innofulfill order id is missing for this shipment' });
+    }
+
+    const pdfBuffer = await generateInnofulfillShippingLabel(innofulfillOrderId);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="shipping-label-${order.id}.pdf"`);
+    return res.status(200).send(pdfBuffer);
+  } catch (error) {
+    const details = error?.details?.data || null;
+    const message = details?.message || error?.message || 'Failed to generate shipping label';
+    const statusCode = error?.details?.statusCode >= 500 ? 500 : 400;
+    return res.status(statusCode).json({ message });
   }
 };
 
@@ -195,29 +365,11 @@ exports.getShipment = async (req, res) => {
     if (!shipment) {
       return res.status(404).json({ message: 'Shipment not found' });
     }
-    if ((shipment.carrier || '').toUpperCase() === 'BORZO') {
+    if ((shipment.carrier || '').toUpperCase() === 'INNOFULFILL') {
       try {
-        const data = await fetchBorzoOrder(shipment.tracking_number);
-        const borzoStatus = extractBorzoStatus(data);
-
-        shipment.status = mapBorzoStatusToShipmentStatus(borzoStatus);
-        shipment.last_event = JSON.stringify({
-          action: 'order',
-          borzo_status: borzoStatus,
-          fetched_at: new Date().toISOString(),
-          borzo_response: data,
-        });
-        await shipment.save();
-
-        const order = await Order.findByPk(shipment.order_id);
-        if (order) {
-          if (shipment.status === 'delivered') order.status = 'delivered';
-          else if (shipment.status === 'cancelled') order.status = 'cancelled';
-          else if (order.status !== 'shipped' && order.status !== 'delivered') order.status = 'shipped';
-          await order.save();
-        }
+        await refreshInnofulfillShipmentState(shipment);
       } catch (e) {
-        console.error('Borzo get-order error:', e?.details || e);
+        console.error('Innofulfill track shipment error:', e?.details || e);
       }
     }
     res.status(200).json(shipment);
@@ -226,13 +378,18 @@ exports.getShipment = async (req, res) => {
   }
 };
 
-exports.calculateBorzoPriceByOrder = async (req, res) => {
+exports.calculateShippingByOrder = async (req, res) => {
   try {
     const { orderId } = req.params;
     const order = await Order.findByPk(orderId, {
       include: [
         { model: User, as: 'customer', attributes: ['name', 'phone'] },
         { model: Wholesaler, as: 'wholesaler', attributes: ['name', 'business_name', 'phone'] },
+        {
+          model: OrderItem,
+          as: 'items',
+          include: [{ model: Product, as: 'product', attributes: ['id', 'name', 'weight', 'length', 'width', 'height'] }],
+        },
       ],
     });
     if (!order) {
@@ -245,44 +402,84 @@ exports.calculateBorzoPriceByOrder = async (req, res) => {
       return res.status(400).json({ message: 'Cannot calculate delivery for cancelled order' });
     }
 
-    const customerName =
-      order.wholesaler?.business_name ||
-      order.wholesaler?.name ||
-      order.customer?.name ||
-      null;
-    const customerPhone = order.wholesaler?.phone || order.customer?.phone || null;
+    const fromPincode = Number(process.env.INNOFULFILL_WAREHOUSE_PINCODE);
+    const pincodeMatch = String(order.shipping_address).match(/\b\d{6}\b/);
+    const toPincode = pincodeMatch ? Number(pincodeMatch[0]) : null;
 
-    const quote = await calculateBorzoOrder({
-      orderId: order.id,
-      dropoff: {
-        address: String(order.shipping_address),
-        name: customerName,
-        phone: customerPhone,
+    if (!Number.isInteger(fromPincode) || !/^\d{6}$/.test(String(fromPincode))) {
+      return res.status(500).json({ message: 'Valid Innofulfill warehouse pincode is missing in server configuration' });
+    }
+    if (!toPincode) {
+      return res.status(400).json({ message: 'Valid 6-digit delivery pincode is required' });
+    }
+
+    let totalWeight = 0;
+    let maxLength = 0;
+    let maxWidth = 0;
+    let maxHeight = 0;
+
+    for (const item of order.items || []) {
+      const product = item.product;
+      if (!product) continue;
+
+      const quantity = Number(item.quantity);
+      const weight = Number(product.weight);
+      const length = Number(product.length);
+      const width = Number(product.width);
+      const height = Number(product.height);
+
+      if (
+        !Number.isFinite(weight) || weight <= 0 ||
+        !Number.isFinite(length) || length <= 0 ||
+        !Number.isFinite(width) || width <= 0 ||
+        !Number.isFinite(height) || height <= 0 ||
+        !Number.isInteger(quantity) || quantity < 1
+      ) {
+        return res.status(400).json({
+          message: `Valid shipping measurements are missing for product: ${product.name || product.id}`,
+        });
+      }
+
+      totalWeight += weight * quantity;
+      maxLength = Math.max(maxLength, length);
+      maxWidth = Math.max(maxWidth, width);
+      maxHeight = Math.max(maxHeight, height);
+    }
+
+    const payload = {
+      fromPincode,
+      toPincode,
+      serviceType: 'ECOMM',
+      productType: 'ECOMM',
+      weight: Number(totalWeight.toFixed(3)),
+      length: Number(maxLength.toFixed(2)),
+      height: Number(maxHeight.toFixed(2)),
+      width: Number(maxWidth.toFixed(2)),
+      includeDefaultCharges: true,
+      userOptions: {
+        insurance: { enabled: false, amount: 0 },
+        cod: String(order.payment_method || '').trim().toLowerCase() === 'cod',
       },
-      matter: `Ashoka order #${order.id}`,
-    });
+      filters: { delivery_mode: 'SURFACE' },
+    };
+
+    const response = await calculateEcommRates(payload);
+    const price = Number(response?.data?.calculation?.totalAmount);
+
+    if (response?.status !== 'success' || !Number.isFinite(price)) {
+      return res.status(502).json({ message: 'Unable to calculate Innofulfill shipping rate', raw: response });
+    }
 
     res.status(200).json({
       order_id: order.id,
-      price: quote.price,
-      raw: quote.raw,
+      price: Number(price.toFixed(2)),
+      raw: response,
     });
   } catch (error) {
-    const details = error?.details?.data || null;
-    const borzoErrors = Array.isArray(details?.errors)
-      ? details.errors.map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
-      : null;
-    const paramErrorsRaw = details?.parameter_errors || details?.param_errors || null;
-    const paramErrors = paramErrorsRaw ? JSON.stringify(paramErrorsRaw) : '';
-    const message =
-      borzoErrors && borzoErrors.length > 0
-        ? `Borzo error: ${borzoErrors.join(', ')}${paramErrors ? ` | parameter_errors: ${paramErrors}` : ''}`
-        : error?.message || 'Server error';
-    const statusCode =
-      error?.code === 'BORZO_TOKEN_MISSING' || error?.code === 'BORZO_WAREHOUSE_ADDRESS_MISSING'
-        ? 500
-        : 400;
-    res.status(statusCode).json({ message });
+    console.error('Calculate shipping by order error:', error?.details || error);
+    res.status(error?.details?.statusCode >= 500 ? 500 : 400).json({
+      message: error?.message || 'Failed to calculate shipping quote',
+    });
   }
 };
 
@@ -293,9 +490,9 @@ exports.listByOrder = async (req, res) => {
       where: { order_id: orderId },
       order: [['created_at', 'DESC']]
     });
-    const hasBorzo = shipments.some((s) => String(s.carrier || '').toUpperCase() === 'BORZO');
-    const filtered = hasBorzo
-      ? shipments.filter((s) => String(s.carrier || '').toUpperCase() === 'BORZO')
+    const hasInnofulfill = shipments.some((s) => String(s.carrier || '').toUpperCase() === 'INNOFULFILL');
+    const filtered = hasInnofulfill
+      ? shipments.filter((s) => String(s.carrier || '').toUpperCase() === 'INNOFULFILL')
       : shipments;
     res.status(200).json({ shipments: filtered });
   } catch (error) {
@@ -305,166 +502,73 @@ exports.listByOrder = async (req, res) => {
 
 exports.webhook = async (req, res) => {
   try {
-    const tracking_number =
-      req.body?.tracking_number ??
-      req.body?.order_id ??
-      req.body?.order?.order_id ??
-      req.body?.order?.id ??
-      req.body?.delivery?.order_id ??
-      req.body?.delivery?.id ??
-      null;
+    const tenantHeader = String(req.headers['x-tenant-id'] || '').trim();
+    const expectedTenant = String(process.env.INNOFULFILL_TENANT_ID || '').trim();
+    const webhookEvent = String(req.headers['x-webhook-event'] || '').trim();
+    const webhookId = String(req.headers['x-webhook-id'] || '').trim();
+    const payload = req.body || {};
+    const innofulfillData = payload?.data || null;
 
-    const statusRaw =
-      req.body?.status ??
-      req.body?.order?.status ??
-      req.body?.order?.delivery?.status ??
-      req.body?.delivery?.status ??
-      null;
+    if (innofulfillData) {
+      if (expectedTenant && tenantHeader && tenantHeader !== expectedTenant) {
+        return res.status(403).json({ message: 'Webhook tenant mismatch' });
+      }
 
-    if (!tracking_number || !statusRaw) {
-      return res.status(400).json({ message: 'tracking_number (or order_id) and status are required' });
-    }
+      const awbNumber = String(innofulfillData?.awbNumber || '').trim();
+      const orderStatusRaw =
+        innofulfillData?.orderStatus ||
+        payload?.event?.eventCode ||
+        webhookEvent ||
+        null;
 
-    const shipment = await Shipment.findOne({ where: { tracking_number: String(tracking_number) } });
-    if (!shipment) {
-      return res.status(404).json({ message: 'Shipment not found' });
-    }
-    const normalizedStatus = mapBorzoStatusToShipmentStatus(statusRaw);
-    shipment.status = normalizedStatus;
-    shipment.last_event = JSON.stringify({
-      action: 'webhook',
-      received_at: new Date().toISOString(),
-      borzo_status: statusRaw,
-      payload: req.body,
-    });
-    await shipment.save();
-    const order = await Order.findByPk(shipment.order_id);
-    if (order) {
-      if (normalizedStatus === 'delivered') order.status = 'delivered';
-      else if (normalizedStatus === 'cancelled') order.status = 'cancelled';
-      else order.status = 'shipped';
-      await order.save();
-    }
-    res.status(200).json({ message: 'Webhook processed' });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error', error: error.message });
-  }
-};
+      let shipment = null;
+      if (awbNumber) {
+        shipment = await Shipment.findOne({ where: { tracking_number: awbNumber } });
+      }
 
-exports.refreshBorzoStatusByOrder = async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const shipment = await Shipment.findOne({
-      where: { order_id: orderId, carrier: 'BORZO' },
-      order: [['created_at', 'DESC']],
-    });
-    if (!shipment) {
-      return res.status(404).json({ message: 'Borzo shipment not found for this order' });
-    }
+      if (!shipment) {
+        const localOrderId = parseLocalOrderIdFromReference(innofulfillData?.referenceId);
+        if (localOrderId) {
+          shipment = await Shipment.findOne({
+            where: { order_id: localOrderId },
+            order: [['created_at', 'DESC']],
+          });
+        }
+      }
 
-    const data = await fetchBorzoOrder(shipment.tracking_number);
-    const borzoStatus = extractBorzoStatus(data);
+      if (!shipment) {
+        return res.status(404).json({ message: 'Shipment not found' });
+      }
 
-    shipment.status = mapBorzoStatusToShipmentStatus(borzoStatus);
-    shipment.last_event = JSON.stringify({
-      action: 'order',
-      borzo_status: borzoStatus,
-      fetched_at: new Date().toISOString(),
-      borzo_response: data,
-    });
-    await shipment.save();
-
-    const order = await Order.findByPk(shipment.order_id);
-    if (order) {
-      if (shipment.status === 'delivered') order.status = 'delivered';
-      else if (shipment.status === 'cancelled') order.status = 'cancelled';
-      else if (order.status !== 'shipped' && order.status !== 'delivered') order.status = 'shipped';
-      await order.save();
-    }
-
-    res.status(200).json({
-      order_id: shipment.order_id,
-      courier_order_id: shipment.tracking_number,
-      courier_status: shipment.status,
-    });
-  } catch (error) {
-    console.error('Borzo refresh status error:', error?.details || error);
-    res.status(500).json({ message: 'Server error', error: error.message });
-  }
-};
-
-exports.retryBorzoCreateByOrder = async (req, res) => {
-  try {
-    const { orderId } = req.params;
-    const order = await Order.findByPk(orderId, {
-      include: [
-        { model: User, as: 'customer', attributes: ['name', 'phone'] },
-        { model: Wholesaler, as: 'wholesaler', attributes: ['name', 'business_name', 'phone'] },
-      ],
-    });
-    if (!order) {
-      return res.status(404).json({ message: 'Order not found' });
-    }
-    if (!order.shipping_address) {
-      return res.status(400).json({ message: 'Order shipping address is missing' });
-    }
-
-    const customerName =
-      order.wholesaler?.business_name ||
-      order.wholesaler?.name ||
-      order.customer?.name ||
-      null;
-    const customerPhone = order.wholesaler?.phone || order.customer?.phone || null;
-
-    const { courierOrderId, raw } = await createBorzoDeliveryOrder({
-      orderId: order.id,
-      dropoff: {
-        address: String(order.shipping_address),
-        name: customerName,
-        phone: customerPhone,
-      },
-      matter: `Ashoka order #${order.id}`,
-    });
-
-    const lastEvent = JSON.stringify({
-      action: 'create-order',
-      courier_order_id: courierOrderId,
-      retried_at: new Date().toISOString(),
-      borzo_response: raw,
-    });
-
-    const existing = await Shipment.findOne({
-      where: { order_id: order.id, carrier: 'BORZO' },
-      order: [['created_at', 'DESC']],
-    });
-
-    if (existing) {
-      existing.tracking_number = courierOrderId;
-      existing.status = 'created';
-      existing.last_event = lastEvent;
-      await existing.save();
-    } else {
-      await Shipment.create({
-        order_id: order.id,
-        tracking_number: courierOrderId,
-        carrier: 'BORZO',
-        status: 'created',
-        last_event: lastEvent,
+      const normalizedStatus = mapInnofulfillStatusToShipmentStatus(orderStatusRaw);
+      const previousEvent = parseShipmentLastEvent(shipment);
+      shipment.status = normalizedStatus;
+      shipment.last_event = JSON.stringify({
+        action: 'webhook',
+        received_at: new Date().toISOString(),
+        courier_order_id:
+          innofulfillData?.orderId ||
+          previousEvent?.courier_order_id ||
+          null,
+        webhook: {
+          id: webhookId || payload?.id || null,
+          event: webhookEvent || payload?.event?.triggerEventName || null,
+          tenantId: tenantHeader || payload?.tenantId || null,
+          timestamp: req.headers['x-webhook-timestamp'] || payload?.timestamp || null,
+        },
+        innofulfill_status: orderStatusRaw,
+        innofulfill_payload: payload,
       });
+      await shipment.save();
+      await syncOrderStatusFromShipment(shipment);
+
+      return res.status(200).json({ message: 'Webhook processed' });
     }
 
-    if (order.status !== 'shipped' && order.status !== 'delivered') {
-      order.status = 'shipped';
-      await order.save();
-    }
-
-    res.status(200).json({
-      order_id: order.id,
-      courier_order_id: courierOrderId,
-      courier_status: 'created',
-    });
+    return res.status(400).json({ message: 'Unsupported webhook payload' });
   } catch (error) {
-    console.error('Borzo retry create error:', error?.details || error);
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 };
+
+

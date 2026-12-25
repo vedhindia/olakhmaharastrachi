@@ -13,8 +13,8 @@ process.on('unhandledRejection', (reason, promise) => {
 
 const app = require('./src/app');
 const sequelize = require('./src/config/database');
-const { Op } = require('sequelize');
-const { Coupon, Review, Product, User, Wholesaler, CommunicationLog, Category, ProductImage, Order, CartItem, OrderItem, ProductVariant, AdminUser } = require('./src/models');
+const { Op, QueryTypes } = require('sequelize');
+const { Coupon, Review, Product, User, Wholesaler, CommunicationLog, Category, ProductImage, Order, CartItem, OrderItem, ProductVariant } = require('./src/models');
 const fixProductImages = require('./scripts/fix_product_images');
 
 const PORT = process.env.PORT || 5003; 
@@ -58,6 +58,25 @@ const initDbAndSeed = async () => {
   await sequelize.authenticate();
   console.log('Database connected successfully.');
 
+  // Ensure products.min_order_qty column exists (wholesaler minimum order quantity).
+  // Guarded + idempotent: only adds the column when it is missing.
+  try {
+    const existingCols = await sequelize.query(
+      `SELECT COLUMN_NAME AS name
+       FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products' AND COLUMN_NAME = 'min_order_qty'`,
+      { type: QueryTypes.SELECT }
+    );
+    if (!existingCols.length) {
+      await sequelize.query(
+        `ALTER TABLE products ADD COLUMN min_order_qty INT NOT NULL DEFAULT 12`
+      );
+      console.log('products.min_order_qty column added.');
+    }
+  } catch (minQtyError) {
+    console.error('Error ensuring products.min_order_qty column:', minQtyError.message);
+  }
+
   // Single-admin bootstrap runs in every environment (dev + production).
   try {
     await ensurePrimaryAdmin();
@@ -91,14 +110,14 @@ const initDbAndSeed = async () => {
   }
 
   try {
-    await User.sync({ alter: true });
+   await User.sync();
     console.log('User table synced.');
   } catch (userError) {
     console.error('Error syncing User table:', userError.message);
   }
 
   try {
-    await Wholesaler.sync({ alter: true });
+    await Wholesaler.sync();
     console.log('Wholesaler table synced.');
   } catch (wholesalerError) {
     console.error('Error syncing Wholesaler table:', wholesalerError.message);

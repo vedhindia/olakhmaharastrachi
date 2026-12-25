@@ -101,6 +101,16 @@ exports.addToCart = async (req, res) => {
         newQuantity += cartItem.quantity;
     }
 
+    if (userType === 'wholesaler') {
+      const rawMin = Number(product.min_order_qty);
+      const minQty = Number.isFinite(rawMin) && rawMin > 0 ? rawMin : 12;
+      if (newQuantity < minQty) {
+        return res.status(400).json({
+          message: `Minimum order quantity for this product is ${minQty}`,
+        });
+      }
+    }
+
     if (stock < newQuantity) {
       return res.status(400).json({ message: 'Insufficient stock. Available: ' + stock });
     }
@@ -247,6 +257,17 @@ exports.updateCartItem = async (req, res) => {
 
     if (!cartItem) {
       return res.status(404).json({ message: 'Item not found in cart' });
+    }
+
+    if (userType === 'wholesaler' && quantity > 0) {
+      const itemProduct = await Product.findByPk(product_id);
+      const rawMin = Number(itemProduct?.min_order_qty);
+      const minQty = Number.isFinite(rawMin) && rawMin > 0 ? rawMin : 12;
+      if (quantity < minQty) {
+        return res.status(400).json({
+          message: `Minimum order quantity for this product is ${minQty}`,
+        });
+      }
     }
 
     if (quantity <= 0) {

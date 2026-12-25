@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Container, Row, Col, Form, Button, Alert, Spinner } from 'react-bootstrap';
+import { Container, Row, Col, Form, Button, Alert, Spinner, Modal } from 'react-bootstrap';
 import { useNavigate, Link } from 'react-router-dom';
 import './AuthForms.css';
 
@@ -7,15 +7,21 @@ const API_BASE = '/api';
 
 const WholesalerRegister = () => {
   const [name, setName] = useState('');
+  const [businessName, setBusinessName] = useState('');
   const [address, setAddress] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [gstNumber, setGstNumber] = useState('');
+  const [city, setCity] = useState('');
+  const [stateName, setStateName] = useState('');
+  const [pincode, setPincode] = useState('');
   const [documents, setDocuments] = useState([]);
   const [otp, setOtp] = useState('');
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [showApprovalPopup, setShowApprovalPopup] = useState(false);
   const navigate = useNavigate();
 
   const handleSendOtp = async (event) => {
@@ -63,6 +69,11 @@ const WholesalerRegister = () => {
       return;
     }
 
+    if (!documents || documents.length === 0) {
+      setError('Please upload your Wholesaler Shop Act License document before completing registration.');
+      return;
+    }
+
     setLoading(true);
     try {
       const verifyForm = new FormData();
@@ -70,7 +81,12 @@ const WholesalerRegister = () => {
       if (phone) verifyForm.append('phone', phone);
       verifyForm.append('otp', otp);
       if (name) verifyForm.append('name', name);
+      if (businessName) verifyForm.append('business_name', businessName);
       if (address) verifyForm.append('address', address);
+      if (gstNumber) verifyForm.append('gst_number', gstNumber);
+      if (city) verifyForm.append('city', city);
+      if (stateName) verifyForm.append('state', stateName);
+      if (pincode) verifyForm.append('pincode', pincode);
       if (documents && documents.length > 0) {
         Array.from(documents).forEach((file) => verifyForm.append('documents', file));
       }
@@ -93,6 +109,11 @@ const WholesalerRegister = () => {
         const updatedWholesaler = {
           ...data.wholesaler,
           name,
+          business_name: businessName || data.wholesaler.business_name,
+          gst_number: gstNumber || data.wholesaler.gst_number,
+          city: city || data.wholesaler.city,
+          state: stateName || data.wholesaler.state,
+          pincode: pincode || data.wholesaler.pincode,
           email: email || data.wholesaler.email,
           phone: phone || data.wholesaler.phone,
           address,
@@ -117,7 +138,7 @@ const WholesalerRegister = () => {
       }
 
       setMessage(data.message || 'Registration submitted. Your account will be reviewed.');
-      navigate('/wholesaler-dashboard');
+      setShowApprovalPopup(true);
     } catch (err) {
       setError(err.message || 'Something went wrong');
     } finally {
@@ -127,6 +148,11 @@ const WholesalerRegister = () => {
 
   const handleDocumentsChange = (event) => {
     setDocuments(event.target.files);
+  };
+
+  const handleApprovalPopupClose = () => {
+    setShowApprovalPopup(false);
+    navigate('/wholesaler-login');
   };
 
   return (
@@ -156,6 +182,15 @@ const WholesalerRegister = () => {
                       value={name}
                       onChange={(event) => setName(event.target.value)}
                       placeholder="Enter your name"
+                    />
+                  </Form.Group>
+                  <Form.Group className="mb-3" controlId="wholesalerRegisterBusinessName">
+                    <Form.Label>Business Name</Form.Label>
+                    <Form.Control
+                      type="text"
+                      value={businessName}
+                      onChange={(event) => setBusinessName(event.target.value)}
+                      placeholder="Enter your business name"
                     />
                   </Form.Group>
                   <Form.Group className="mb-3" controlId="wholesalerRegisterAddress">
@@ -192,11 +227,61 @@ const WholesalerRegister = () => {
                       </Form.Group>
                     </Col>
                   </Row>
+                  <Row>
+                    <Col md={6}>
+                      <Form.Group className="mb-3" controlId="wholesalerRegisterCity">
+                        <Form.Label>City</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={city}
+                          onChange={(event) => setCity(event.target.value)}
+                          placeholder="Enter your city"
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3" controlId="wholesalerRegisterState">
+                        <Form.Label>State</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={stateName}
+                          onChange={(event) => setStateName(event.target.value)}
+                          placeholder="Enter your state"
+                        />
+                      </Form.Group>
+                    </Col>
+                  </Row>
+                  <Row>
+                    <Col md={6}>
+                      <Form.Group className="mb-3" controlId="wholesalerRegisterPincode">
+                        <Form.Label>Pincode</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={pincode}
+                          onChange={(event) => setPincode(event.target.value)}
+                          placeholder="Enter your pincode"
+                          maxLength={6}
+                        />
+                      </Form.Group>
+                    </Col>
+                    <Col md={6}>
+                      <Form.Group className="mb-3" controlId="wholesalerRegisterGst">
+                        <Form.Label>GST Number</Form.Label>
+                        <Form.Control
+                          type="text"
+                          value={gstNumber}
+                          onChange={(event) => setGstNumber(event.target.value)}
+                          placeholder="Enter your GST number"
+                        />
+                      </Form.Group>
+                    </Col>
+                  </Row>
                   <Form.Group className="mb-3" controlId="wholesalerRegisterDocuments">
                     <Form.Label>Upload Documents</Form.Label>
                     <Form.Control
                       type="file"
                       multiple
+                      required
                       onChange={handleDocumentsChange}
                     />
                     {documents && documents.length > 0 && (
@@ -204,6 +289,9 @@ const WholesalerRegister = () => {
                         {Array.from(documents).map((file) => file.name).join(', ')}
                       </div>
                     )}
+                    <Form.Text className="text-muted d-block mt-1">
+                      Note: Uploading your Wholesaler Shop Act License is mandatory. Once uploaded, your request will be sent to the admin for approval.
+                    </Form.Text>
                   </Form.Group>
                 </>
               )}
@@ -244,6 +332,21 @@ const WholesalerRegister = () => {
           </Col>
         </Row>
       </Container>
+
+      <Modal show={showApprovalPopup} onHide={handleApprovalPopupClose} centered>
+        <Modal.Header closeButton>
+          <Modal.Title>Registration Submitted</Modal.Title>
+        </Modal.Header>
+        <Modal.Body>
+          Your registration request has been sent to the admin for verification and approval.
+          After approval, you can login to your dashboard.
+        </Modal.Body>
+        <Modal.Footer>
+          <Button variant="dark" onClick={handleApprovalPopupClose}>
+            Go to Login
+          </Button>
+        </Modal.Footer>
+      </Modal>
     </div>
   );
 };

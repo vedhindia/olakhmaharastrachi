@@ -131,11 +131,17 @@ exports.sendOtp = async (req, res) => {
         is_verified: false,
         status: 'pending' // Default status is pending for wholesalers
       });
-    } else {
-      // Update existing wholesaler OTP
+    } else if (mode === 'login') {
+      // Update existing wholesaler OTP for login
       wholesaler.otp = otp;
       wholesaler.otp_expiry = otp_expiry;
       await wholesaler.save();
+    } else {
+      // Registration attempted with an email/phone that already exists
+      return res.status(400).json({
+        success: false,
+        message: `This ${type} is already registered. Please login instead.`
+      });
     }
 
     // Send OTP
@@ -156,7 +162,7 @@ exports.sendOtp = async (req, res) => {
 
 exports.verifyOtp = async (req, res) => {
   try {
-    const { email, phone, otp, name, address, business_name, gst_number, city, state, pincode } = req.body;
+    const { email, phone, otp, name, address, business_name, gst_number, city, state, pincode, mode } = req.body;
     
     if ((!email && !phone) || !otp) {
       return res.status(400).json({ message: 'Email/Phone and OTP are required' });
@@ -178,6 +184,17 @@ exports.verifyOtp = async (req, res) => {
 
     if (new Date() > wholesaler.otp_expiry) {
       return res.status(400).json({ message: 'OTP has expired' });
+    }
+
+    // Login is allowed only after admin approval
+    if (mode === 'login' && wholesaler.status !== 'approved') {
+      return res.status(403).json({
+        success: false,
+        message:
+          wholesaler.status === 'pending'
+            ? 'Your account is awaiting admin approval. You can login once the admin approves your registration.'
+            : 'Your account is not approved. Please contact the admin for assistance.'
+      });
     }
 
     if (email && email !== wholesaler.email) {

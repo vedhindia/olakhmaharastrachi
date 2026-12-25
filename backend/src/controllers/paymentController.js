@@ -4,62 +4,110 @@ const nodemailer = require('nodemailer');
 const { Order, Cart, CartItem, Product, OrderItem, Coupon, User, Wholesaler, Shipment, ProductVariant } = require('../models');
 const sequelize = require('../config/database');
 const { Op } = require('sequelize');
-const { createBorzoDeliveryOrder, calculateBorzoOrder } = require('../utils/borzoService');
+const {
+  calculateEcommRates,
+  createInnofulfillOrder,
+  buildInnofulfillCreateOrderPayload,
+  extractInnofulfillCreateOrderResult,
+} = require('../services/innofulfillService');
 const { validateWholesalerLimits } = require('../utils/wholesalerLimits');
 const {
   buildInvoicePdfBuffer,
   buildPublicOrderId: buildPublicOrderIdFromOrderController,
 } = require('./orderController');
 
-const parseNonNegativeNumber = (value) => {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return n < 0 ? 0 : n;
-};
+const buildInnofulfillPackageMetrics = (items = []) => {
+  let totalWeight = 0;
+  let maxLength = 0;
+  let maxWidth = 0;
+  let maxHeight = 0;
 
-const getShippingMargin = () => {
-  const percent = parseNonNegativeNumber(process.env.BORZO_SHIPPING_MARGIN_PERCENT);
-  const flat = parseNonNegativeNumber(process.env.BORZO_SHIPPING_MARGIN_FLAT);
-  return { percent, flat };
-};
+  for (const item of items) {
+    const product = item?.product || {};
+    const quantity = Number(item?.quantity ?? 1);
+    const weight = Number(product?.weight);
+    const length = Number(product?.length);
+    const width = Number(product?.width);
+    const height = Number(product?.height);
 
-const calculateShippingFee = async ({ shippingAddress, customer, userType, dropoffPhone }) => {
-  const phone = dropoffPhone || customer?.phone || null;
-  const dropoffName =
-    userType === 'wholesaler'
-      ? customer?.business_name || customer?.name || null
-      : customer?.name || null;
+    if (
+      !Number.isFinite(weight) || weight <= 0 ||
+      !Number.isFinite(length) || length <= 0 ||
+      !Number.isFinite(width) || width <= 0 ||
+      !Number.isFinite(height) || height <= 0 ||
+      !Number.isInteger(quantity) || quantity < 1
+    ) {
+      throw new Error(
+        `Valid shipping measurements are missing for product: ${product?.name || item?.product_name || item?.product_id || 'Unknown'}`
+      );
+    }
 
-  const quote = await calculateBorzoOrder({
-    orderId: null,
-    dropoff: {
-      address: String(shippingAddress),
-      name: dropoffName,
-      phone,
-    },
-    matter: 'Ashoka checkout quote',
-  });
-
-  const basePrice = parseNonNegativeNumber(quote.price);
-  const { percent, flat } = getShippingMargin();
-  const marginAmount = basePrice * (percent / 100) + flat;
-  const shippingFee = Math.max(0, basePrice + marginAmount);
+    totalWeight += weight * quantity;
+    maxLength = Math.max(maxLength, length);
+    maxWidth = Math.max(maxWidth, width);
+    maxHeight = Math.max(maxHeight, height);
+  }
 
   return {
-    shippingFee: Number(shippingFee.toFixed(2)),
-    basePrice: Number(basePrice.toFixed(2)),
-    marginAmount: Number(marginAmount.toFixed(2)),
-    raw: quote.raw,
+    weight: Number(totalWeight.toFixed(3)),
+    length: Number(maxLength.toFixed(2)),
+    width: Number(maxWidth.toFixed(2)),
+    height: Number(maxHeight.toFixed(2)),
   };
 };
 
-const triggerBorzoDeliveryCreationAfterPayment = async (order) => {
+const calculateShippingFee = async ({ shippingAddress, paymentMethod, items }) => {
+  const address = String(shippingAddress || '');
+  const pincodeMatch = address.match(/\b\d{6}\b/);
+  const toPincode = pincodeMatch ? Number(pincodeMatch[0]) : null;
+  const fromPincode = Number(process.env.INNOFULFILL_WAREHOUSE_PINCODE);
+
+  if (!toPincode) {
+    throw new Error('Valid 6-digit delivery pincode is required.');
+  }
+
+  if (!Number.isInteger(fromPincode) || !/^\d{6}$/.test(String(fromPincode))) {
+    throw new Error('Valid Innofulfill warehouse pincode is missing in server configuration.');
+  }
+
+  const packageMetrics = buildInnofulfillPackageMetrics(items);
+  const result = await calculateEcommRates({
+    fromPincode,
+    toPincode,
+    serviceType: 'ECOMM',
+    productType: 'ECOMM',
+    weight: packageMetrics.weight,
+    length: packageMetrics.length,
+    height: packageMetrics.height,
+    width: packageMetrics.width,
+    includeDefaultCharges: true,
+    userOptions: {
+      insurance: { enabled: false, amount: 0 },
+      cod: String(paymentMethod || '').trim().toLowerCase() === 'cod',
+    },
+    filters: {
+      delivery_mode: 'SURFACE',
+    },
+  });
+
+  const shippingFee = Number(result?.data?.calculation?.totalAmount);
+  if (!Number.isFinite(shippingFee) || shippingFee < 0) {
+    throw new Error('Unable to calculate Innofulfill shipping charges.');
+  }
+
+  return {
+    shippingFee: Number(shippingFee.toFixed(2)),
+    raw: result,
+  };
+};
+
+const triggerInnofulfillDeliveryCreationAfterPayment = async (order) => {
   try {
     if (!order || !order.id) return;
     if (!order.shipping_address) return;
 
     const existing = await Shipment.findOne({
-      where: { order_id: order.id, carrier: 'BORZO' },
+      where: { order_id: order.id, carrier: 'INNOFULFILL' },
       order: [['created_at', 'DESC']],
     });
     if (existing?.tracking_number) return;
@@ -80,27 +128,33 @@ const triggerBorzoDeliveryCreationAfterPayment = async (order) => {
         ? customer?.business_name || customer?.name || null
         : customer?.name || null;
     const customerPhone = customer?.phone || null;
+    if (!customerPhone) return;
 
-    const { courierOrderId, raw } = await createBorzoDeliveryOrder({
-      orderId: order.id,
-      dropoff: {
-        address: String(order.shipping_address),
-        name: customerName,
-        phone: customerPhone,
-      },
-      matter: `Ashoka order #${order.id}`,
+    const items = await OrderItem.findAll({
+      where: { order_id: order.id },
+      include: [{ model: Product, as: 'product', attributes: ['id', 'name', 'sku', 'description', 'weight', 'length', 'width', 'height'] }],
     });
+    if (!items.length) return;
+
+    const payload = buildInnofulfillCreateOrderPayload({
+      order,
+      customer,
+      userType,
+      items,
+    });
+    const raw = await createInnofulfillOrder(payload);
+    const createResult = extractInnofulfillCreateOrderResult(raw);
 
     const lastEvent = JSON.stringify({
       action: 'create-order',
-      courier_order_id: courierOrderId,
+      courier_order_id: createResult.remoteOrderId || createResult.trackingNumber,
       created_at: new Date().toISOString(),
-      borzo_response: raw,
+      innofulfill_response: raw,
     });
 
     if (existing) {
-      existing.tracking_number = courierOrderId;
-      existing.status = 'created';
+      existing.tracking_number = createResult.trackingNumber;
+      existing.status = createResult.status;
       existing.last_event = lastEvent;
       await existing.save();
       return;
@@ -108,13 +162,13 @@ const triggerBorzoDeliveryCreationAfterPayment = async (order) => {
 
     await Shipment.create({
       order_id: order.id,
-      tracking_number: courierOrderId,
-      carrier: 'BORZO',
-      status: 'created',
+      tracking_number: createResult.trackingNumber,
+      carrier: 'INNOFULFILL',
+      status: createResult.status,
       last_event: lastEvent,
     });
   } catch (err) {
-    console.error('Borzo create delivery error (payment):', err?.details || err);
+    console.error('Innofulfill create delivery error (payment):', err?.details || err);
   }
 };
 
@@ -209,13 +263,13 @@ const sendOrderConfirmationEmail = async (orderId) => {
       'We will notify you when your order is processed.',
       '',
       'Regards,',
-      'Ashoka',
+      'Maharashtrachi Olakh',
     ].join('\n');
 
     const frontendBase =
       process.env.FRONTEND_BASE_URL ||
       process.env.STORE_FRONT_URL ||
-      'https://ashokaproducts.in';
+      'https://maharashtrachiolakh.com';
 
     const orderUrl = `${frontendBase.replace(/\/+$/, '')}/orders?orderId=${encodeURIComponent(
       order.id,
@@ -348,7 +402,7 @@ const sendOrderConfirmationEmail = async (orderId) => {
     const from =
       process.env.FROM_EMAIL ||
       process.env.ADMIN_EMAIL ||
-      'no-reply@ecommerce-ashoka.local';
+      'no-reply@maharashtrachiolakh.com';
 
     const invoicePdf = await buildInvoicePdfBuffer({ order });
     const invoicePublicId = buildPublicOrderId(order) || order.id;
@@ -556,27 +610,15 @@ exports.createRazorpayOrder = async (req, res) => {
     try {
       const shippingResult = await calculateShippingFee({
         shippingAddress: shipping_address,
-        customer: req.user,
-        userType: req.userType,
-        dropoffPhone: billing_phone || phone || null,
+        paymentMethod: 'online',
+        items: cart.items,
       });
       shippingFee = shippingResult.shippingFee;
     } catch (error) {
       await t.rollback();
       const details = error?.details?.data || null;
-      const borzoErrors = Array.isArray(details?.errors)
-        ? details.errors.map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
-        : null;
-      const paramErrorsRaw = details?.parameter_errors || details?.param_errors || null;
-      const paramErrors = paramErrorsRaw ? JSON.stringify(paramErrorsRaw) : '';
-      const message =
-        borzoErrors && borzoErrors.length > 0
-          ? `Borzo error: ${borzoErrors.join(', ')}${paramErrors ? ` | parameter_errors: ${paramErrors}` : ''}`
-          : error?.message || 'Failed to calculate shipping';
-      const statusCode =
-        error?.code === 'BORZO_TOKEN_MISSING' || error?.code === 'BORZO_WAREHOUSE_ADDRESS_MISSING'
-          ? 500
-          : 400;
+      const message = details?.message || error?.message || 'Failed to calculate shipping';
+      const statusCode = error?.details?.statusCode >= 500 ? 500 : 400;
       return res.status(statusCode).json({ message });
     }
 
@@ -808,27 +850,15 @@ exports.createRazorpayOrderInstant = async (req, res) => {
     try {
       const shippingResult = await calculateShippingFee({
         shippingAddress: shipping_address,
-        customer: req.user,
-        userType: req.userType,
-        dropoffPhone: billing_phone || phone || null,
+        paymentMethod: 'online',
+        items: [{ product, quantity: qty }],
       });
       shippingFee = shippingResult.shippingFee;
     } catch (error) {
       await t.rollback();
       const details = error?.details?.data || null;
-      const borzoErrors = Array.isArray(details?.errors)
-        ? details.errors.map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
-        : null;
-      const paramErrorsRaw = details?.parameter_errors || details?.param_errors || null;
-      const paramErrors = paramErrorsRaw ? JSON.stringify(paramErrorsRaw) : '';
-      const message =
-        borzoErrors && borzoErrors.length > 0
-          ? `Borzo error: ${borzoErrors.join(', ')}${paramErrors ? ` | parameter_errors: ${paramErrors}` : ''}`
-          : error?.message || 'Failed to calculate shipping';
-      const statusCode =
-        error?.code === 'BORZO_TOKEN_MISSING' || error?.code === 'BORZO_WAREHOUSE_ADDRESS_MISSING'
-          ? 500
-          : 400;
+      const message = details?.message || error?.message || 'Failed to calculate shipping';
+      const statusCode = error?.details?.statusCode >= 500 ? 500 : 400;
       return res.status(statusCode).json({ message });
     }
 
@@ -979,7 +1009,7 @@ exports.verifyPayment = async (req, res) => {
       await order.save();
 
       sendOrderConfirmationEmail(order.id);
-      triggerBorzoDeliveryCreationAfterPayment(order);
+      triggerInnofulfillDeliveryCreationAfterPayment(order);
 
       res.status(200).json({ message: 'Payment verified successfully', order_id: order.id });
     } else {
