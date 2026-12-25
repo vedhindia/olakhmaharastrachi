@@ -22,7 +22,7 @@ const Shipment = sequelize.define('Shipment', {
   },
   carrier: {
     type: DataTypes.STRING(50),
-    defaultValue: 'BORZO'
+    defaultValue: 'INNOFULFILL'
   },
   status: {
     type: DataTypes.ENUM('created', 'in_transit', 'delivered', 'cancelled'),

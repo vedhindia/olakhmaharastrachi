@@ -36,9 +36,37 @@ const Product = sequelize.define('Product', {
     type: DataTypes.DECIMAL(10, 2),
     allowNull: true,
   },
+  min_order_qty: {
+    type: DataTypes.INTEGER,
+    allowNull: false,
+    defaultValue: 12,
+    comment: 'Minimum quantity a wholesaler must order per product',
+  },
   stock: {
     type: DataTypes.INTEGER,
     defaultValue: 0,
+  },
+
+    // Shipping Details
+  weight: {
+    type: DataTypes.DECIMAL(10, 3),
+    allowNull: true,
+    comment: 'Product weight in KG',
+  },
+  length: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: true,
+    comment: 'Product length in CM',
+  },
+  width: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: true,
+    comment: 'Product width in CM',
+  },
+  height: {
+    type: DataTypes.DECIMAL(10, 2),
+    allowNull: true,
+    comment: 'Product height in CM',
   },
   created_by: {
     type: DataTypes.INTEGER,
@@ -58,6 +86,10 @@ const Product = sequelize.define('Product', {
   timestamps: true,
   createdAt: 'created_at',
   updatedAt: 'updated_at',
+
+
+
 });
+
 
 module.exports = Product;

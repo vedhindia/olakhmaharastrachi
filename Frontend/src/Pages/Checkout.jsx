@@ -212,19 +212,19 @@ const Checkout = () => {
                 vWholesale != null && !Number.isNaN(vWholesale) && vWholesale > 0
                   ? vWholesale
                   : baseWholesale > 0
-                  ? baseWholesale
-                  : baseRetail > 0
-                  ? baseRetail
-                  : 0;
+                    ? baseWholesale
+                    : baseRetail > 0
+                      ? baseRetail
+                      : 0;
             } else {
               effectivePrice =
                 vRetail != null && !Number.isNaN(vRetail) && vRetail > 0
                   ? vRetail
                   : baseRetail > 0
-                  ? baseRetail
-                  : baseWholesale > 0
-                  ? baseWholesale
-                  : 0;
+                    ? baseRetail
+                    : baseWholesale > 0
+                      ? baseWholesale
+                      : 0;
             }
           }
         }
@@ -312,20 +312,39 @@ const Checkout = () => {
       }
 
       const storedAddress = localStorage.getItem('userAddress') || '';
-      const nameParts = splitFullName(info?.name || '');
 
       const nextDefaults = {
-        firstName: nameParts.first,
-        lastName: nameParts.last,
-        companyName: info?.business_name || info?.company_name || '',
-        address1: storedAddress || info?.address || '',
+        firstName: '',
+        lastName: '',
+        companyName: '',
+        address1: isWholesaler ? info?.address || '' : storedAddress || info?.address || '',
         address2: '',
-        city: info?.city || '',
-        stateName: info?.state || '',
-        postcode: info?.pincode || '',
-        billingEmail: info?.email || '',
-        billingPhone: info?.phone || '',
+        city: '',
+        stateName: '',
+        postcode: '',
+        billingEmail: '',
+        billingPhone: '',
       };
+
+      const applyAccountDetails = (source) => {
+        if (!source || typeof source !== 'object') return;
+        const parts = splitFullName(source.name || '');
+        if (parts.first) nextDefaults.firstName = parts.first;
+        if (parts.last) nextDefaults.lastName = parts.last;
+        const company = source.business_name || source.company_name || source.companyName || '';
+        if (company) nextDefaults.companyName = company;
+        if (source.address && (isWholesaler || !nextDefaults.address1)) {
+          nextDefaults.address1 = source.address;
+        }
+        if (source.city) nextDefaults.city = source.city;
+        if (source.state) nextDefaults.stateName = source.state;
+        if (source.pincode) nextDefaults.postcode = String(source.pincode);
+        if (source.email) nextDefaults.billingEmail = source.email;
+        if (source.phone) nextDefaults.billingPhone = source.phone;
+      };
+
+      // Seed from cached account details first, then overwrite with the freshest profile from the API.
+      applyAccountDetails(info);
 
       try {
         const endpoint = isWholesaler ? `${API_BASE}/wholesalers/profile` : `${API_BASE}/users/profile`;
@@ -336,19 +355,18 @@ const Checkout = () => {
         });
         const data = await response.json();
         if (response.ok && data) {
-          const parts = splitFullName(data.name || '');
-          nextDefaults.firstName = parts.first || nextDefaults.firstName;
-          nextDefaults.lastName = parts.last || nextDefaults.lastName;
-          nextDefaults.billingEmail = data.email || nextDefaults.billingEmail;
-          nextDefaults.billingPhone = data.phone || nextDefaults.billingPhone;
-          nextDefaults.companyName = data.business_name || data.company_name || nextDefaults.companyName;
-          nextDefaults.city = data.city || nextDefaults.city;
-          nextDefaults.stateName = data.state || nextDefaults.stateName;
-          nextDefaults.postcode = data.pincode || nextDefaults.postcode;
-          nextDefaults.address1 = storedAddress || data.address || nextDefaults.address1;
+          applyAccountDetails(data);
         }
       } catch {
         void 0;
+      }
+
+      // Wholesaler registration stores the address as free text; recover the pincode when not stored separately.
+      if (!nextDefaults.postcode && nextDefaults.address1) {
+        const pincodeMatch = String(nextDefaults.address1).match(/\b(\d{6})\b/);
+        if (pincodeMatch) {
+          nextDefaults.postcode = pincodeMatch[1];
+        }
       }
 
       setProfileDefaults(nextDefaults);
@@ -456,14 +474,14 @@ const Checkout = () => {
   const cartItems = cart && Array.isArray(cart.items) ? cart.items : [];
   const instantItems = instantItem
     ? [
-        {
-          id: `${instantItem.productId}-${instantItem.variant_id ?? 'no-variant'}`,
-          product: { name: instantItem.name },
-          variant_name: instantItem.variant_name || null,
-          quantity: instantItem.quantity,
-          itemTotal: instantItem.price * instantItem.quantity,
-        },
-      ]
+      {
+        id: `${instantItem.productId}-${instantItem.variant_id ?? 'no-variant'}`,
+        product: { name: instantItem.name },
+        variant_name: instantItem.variant_name || null,
+        quantity: instantItem.quantity,
+        itemTotal: instantItem.price * instantItem.quantity,
+      },
+    ]
     : [];
   const items = isInstant ? instantItems : cartItems;
   const itemsCount = isInstant
@@ -471,9 +489,9 @@ const Checkout = () => {
       ? instantItem.quantity
       : 0
     : cartItems.reduce(
-        (sum, item) => sum + (Number.isFinite(Number(item.quantity)) ? Number(item.quantity) : 0),
-        0,
-      );
+      (sum, item) => sum + (Number.isFinite(Number(item.quantity)) ? Number(item.quantity) : 0),
+      0,
+    );
   const subtotal = isInstant
     ? instantItem
       ? instantItem.price * instantItem.quantity
@@ -550,11 +568,15 @@ const Checkout = () => {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
+
           body: JSON.stringify({
             shipping_address: buildShippingAddress(),
+            pincode: postcode,
             phone: billingPhone,
             name: `${firstName} ${lastName}`.trim() || undefined,
+            payment_method: paymentMethod,
           }),
+
         });
         const data = await response.json();
         if (!response.ok) {
@@ -562,11 +584,11 @@ const Checkout = () => {
         }
         const fee = Number(
           data?.shipping_fee ??
-            data?.shippingFee ??
-            data?.final_price ??
-            data?.finalPrice ??
-            data?.price ??
-            0,
+          data?.shippingFee ??
+          data?.final_price ??
+          data?.finalPrice ??
+          data?.price ??
+          0,
         );
         if (!Number.isFinite(fee) || fee < 0) {
           throw new Error('Shipping quote is invalid');
@@ -589,7 +611,7 @@ const Checkout = () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [items.length, address1, city, stateName, postcode, billingPhone, firstName, lastName, buildShippingAddress]);
+  }, [items.length, address1, city, stateName, postcode, billingPhone, firstName, lastName, paymentMethod, buildShippingAddress]);
 
   const loadRazorpayScript = () =>
     new Promise((resolve) => {
@@ -651,7 +673,7 @@ const Checkout = () => {
         if (createData.hint === 'Razorpay_credentials_mismatch' && !isInstant) {
           setError(
             (createData.message || 'Razorpay is currently unavailable.') +
-              ' Your order has not been charged. Payment method has been automatically switched to Cash on Delivery (COD) — you can click Place Order now.',
+            ' Your order has not been charged. Payment method has been automatically switched to Cash on Delivery (COD) — you can click Place Order now.',
           );
           setMessage(
             '⚠ Razorpay credentials in backend are currently misconfigured. Ask store admin to regenerate API Keys in dashboard.razorpay.com → Settings → API Keys. Switching to COD.',
@@ -662,7 +684,7 @@ const Checkout = () => {
         }
         if (createData.hint === 'Razorpay_credentials_mismatch' && isInstant) {
           setError(
-          (createData.message || 'Razorpay is currently unavailable.') +
+            (createData.message || 'Razorpay is currently unavailable.') +
             ' Your order has not been charged. Please switch Payment Method to Cash on Delivery (COD) using the radio button above, then click Place Order.',
           );
           setMessage(
@@ -802,26 +824,26 @@ const Checkout = () => {
       const url = isInstant ? `${API_BASE}/orders/instant` : `${API_BASE}/orders/place`;
       const body = isInstant
         ? (() => {
-            const ib = {
-              product_id: instantItem.productId,
-              quantity: instantItem.quantity,
-              shipping_address: shippingAddress,
-              billing_phone: billingPhone,
-              payment_method: paymentMethod || 'cod',
-              notes: orderNotes,
-            };
-            if (instantItem.variant_id != null) {
-              ib.variant_id = Number(instantItem.variant_id);
-            }
-            return ib;
-          })()
-        : {
+          const ib = {
+            product_id: instantItem.productId,
+            quantity: instantItem.quantity,
             shipping_address: shippingAddress,
             billing_phone: billingPhone,
             payment_method: paymentMethod || 'cod',
             notes: orderNotes,
-            coupon_code: appliedCouponCode || undefined,
           };
+          if (instantItem.variant_id != null) {
+            ib.variant_id = Number(instantItem.variant_id);
+          }
+          return ib;
+        })()
+        : {
+          shipping_address: shippingAddress,
+          billing_phone: billingPhone,
+          payment_method: paymentMethod || 'cod',
+          notes: orderNotes,
+          coupon_code: appliedCouponCode || undefined,
+        };
       const response = await fetch(url, {
         method: 'POST',
         headers: {

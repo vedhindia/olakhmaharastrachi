@@ -342,7 +342,7 @@ const Dashboard = () => {
             <div>
               <Modal.Title className="fw-bold">Payment History</Modal.Title>
               <div className="text-muted small">
-                Online revenue counts paid orders. COD revenue counts delivered orders (after Borzo marks delivered).
+                Online revenue counts paid orders. COD revenue counts delivered orders (after Innofulfill marks delivered).
               </div>
             </div>
           </Modal.Header>

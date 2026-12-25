@@ -5,11 +5,53 @@ const { Op } = require('sequelize');
 const { AdminUser } = require('../models');
 const sendEmail = require('../utils/emailService');
 
+const ensurePrimaryAdminAccount = async () => {
+  const envEmail = String(process.env.PRIMARY_ADMIN_EMAIL || '').trim();
+  const envPassword = String(process.env.PRIMARY_ADMIN_PASSWORD || '').trim();
+  const envName = String(process.env.PRIMARY_ADMIN_NAME || 'Admin').trim() || 'Admin';
+
+  if (!envEmail || !envPassword) {
+    return null;
+  }
+
+  const existingAdmin = await AdminUser.findOne({ where: { email: envEmail } });
+  if (!existingAdmin) {
+    return AdminUser.create({
+      name: envName,
+      email: envEmail,
+      password: envPassword,
+      role: 'admin',
+      status: true,
+    });
+  }
+
+  let changed = false;
+  if (existingAdmin.name !== envName) {
+    existingAdmin.name = envName;
+    changed = true;
+  }
+  if (!existingAdmin.status) {
+    existingAdmin.status = true;
+    changed = true;
+  }
+  const matchesEnvPassword = await existingAdmin.validatePassword(envPassword);
+  if (!matchesEnvPassword) {
+    existingAdmin.password = envPassword;
+    changed = true;
+  }
+
+  if (changed) {
+    await existingAdmin.save();
+  }
+
+  return existingAdmin;
+};
+
 const getPrimaryAdminId = async () => {
   const envEmail = String(process.env.PRIMARY_ADMIN_EMAIL || '').trim();
   if (envEmail) {
-    const byEmail = await AdminUser.findOne({ attributes: ['id'], where: { email: envEmail } });
-    if (byEmail) return byEmail.id;
+    const ensuredPrimaryAdmin = await ensurePrimaryAdminAccount();
+    if (ensuredPrimaryAdmin) return ensuredPrimaryAdmin.id;
   }
   const first = await AdminUser.findOne({ attributes: ['id'], order: [['id', 'ASC']] });
   return first ? first.id : null;
@@ -47,8 +89,13 @@ exports.register = async (req, res) => {
 exports.login = async (req, res) => {
   try {
     const { email, password } = req.body;
+    const normalizedEmail = String(email || '').trim();
+    const ensuredPrimaryAdmin = await ensurePrimaryAdminAccount();
 
-    const admin = await AdminUser.findOne({ where: { email } });
+    const admin =
+      ensuredPrimaryAdmin && ensuredPrimaryAdmin.email === normalizedEmail
+        ? ensuredPrimaryAdmin
+        : await AdminUser.findOne({ where: { email: normalizedEmail } });
     if (!admin) {
       return res.status(400).json({ message: 'Invalid credentials' });
     }

@@ -154,7 +154,8 @@ const mapApiProductToCard = (product) => {
     oldPrice,
     badge,
     badgeType: badge ? 'sale' : '',
-    image: imageUrl
+    image: imageUrl,
+    min_order_qty: product.min_order_qty != null ? Number(product.min_order_qty) : 12
   };
 };
 
@@ -348,7 +349,7 @@ const Home = () => {
     }
   };
 
-  const handleAddToCart = async (productId, event) => {
+  const handleAddToCart = async (productId, event, minOrderQty) => {
     if (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -382,13 +383,17 @@ const Home = () => {
         }
         return;
       }
+      const isWholesaler =
+        typeof localStorage !== 'undefined' && !!localStorage.getItem('wholesalerToken');
+      const orderQty =
+        isWholesaler && minOrderQty && Number(minOrderQty) > 0 ? Number(minOrderQty) : 1;
       const response = await fetch(`${API_BASE}/cart/add`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ product_id: productId, quantity: 1 }),
+        body: JSON.stringify({ product_id: productId, quantity: orderQty }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -793,7 +798,7 @@ const Home = () => {
                           <button
                             className="action-btn"
                             aria-label="Add to Cart"
-                            onClick={(event) => handleAddToCart(product.id, event)}
+                            onClick={(event) => handleAddToCart(product.id, event, product.min_order_qty)}
                           >
                             <ShoppingBag size={18} />
                           </button>
@@ -835,7 +840,7 @@ const Home = () => {
                             size="sm"
                             className="flex-fill d-flex align-items-center justify-content-center border-0"
                             style={{ backgroundColor: 'rgb(86, 22, 12)', color: 'white', paddingTop: 0, paddingBottom: 0, paddingLeft: '0.25rem', paddingRight: '0.25rem', fontSize: 'clamp(0.5rem, 1.5vw, 0.7rem)', height: '28px', lineHeight: '1', whiteSpace: 'nowrap', textAlign: 'center' }}
-                            onClick={(event) => handleAddToCart(product.id, event)}
+                            onClick={(event) => handleAddToCart(product.id, event, product.min_order_qty)}
                           >
                             ADD TO CART
                           </Button>

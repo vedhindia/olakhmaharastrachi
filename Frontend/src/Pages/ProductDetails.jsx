@@ -132,6 +132,7 @@ const mapApiProductToView = (product) => {
   const min_wholesaler_price = product.min_wholesaler_price != null ? Number(product.min_wholesaler_price) : null;
   const max_wholesaler_price = product.max_wholesaler_price != null ? Number(product.max_wholesaler_price) : null;
   const effective_stock = product.effective_stock != null ? Number(product.effective_stock) : (product.stock_quantity != null ? Number(product.stock_quantity) : 0);
+  const min_order_qty = product.min_order_qty != null ? Number(product.min_order_qty) : 12;
 
   return {
     id: product.id,
@@ -153,6 +154,7 @@ const mapApiProductToView = (product) => {
     min_wholesaler_price,
     max_wholesaler_price,
     effective_stock,
+    min_order_qty,
   };
 };
 
@@ -184,6 +186,10 @@ const ProductDetails = () => {
   const [effectivePrice, setEffectivePrice] = useState(0);
   const [effectiveStock, setEffectiveStock] = useState(0);
   const navigate = useNavigate();
+
+  const isWholesaleUser = getUserTier() === 'wholesale';
+  const minSelectableQty =
+    isWholesaleUser && product && product.min_order_qty ? Number(product.min_order_qty) : 1;
 
   const getActiveVariants = (p) => {
     const list = p && Array.isArray(p.variants) ? p.variants : [];
@@ -293,7 +299,11 @@ const ProductDetails = () => {
         const viewProduct = mapApiProductToView(data);
         setProduct(viewProduct);
         setActiveImageIndex(0);
-        setQuantity(1);
+        const initialMinQty =
+          getUserTier() === 'wholesale' && viewProduct.min_order_qty
+            ? Number(viewProduct.min_order_qty)
+            : 1;
+        setQuantity(initialMinQty);
         const activeVariants = getActiveVariants(viewProduct);
         if (viewProduct.variant_type !== 'none' && activeVariants.length > 0) {
           const firstVariantId = activeVariants[0].id != null ? Number(activeVariants[0].id) : null;
@@ -769,7 +779,7 @@ const ProductDetails = () => {
                           type="button"
                           className="qty-btn"
                           onClick={() =>
-                            setQuantity((prev) => (prev > 1 ? prev - 1 : 1))
+                            setQuantity((prev) => (prev > minSelectableQty ? prev - 1 : minSelectableQty))
                           }
                         >
                           −

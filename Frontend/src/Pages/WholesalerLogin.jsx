@@ -82,7 +82,7 @@ const WholesalerLogin = () => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ email, otp }),
+        body: JSON.stringify({ email, otp, mode: 'login' }),
       });
 
       const data = await response.json();
