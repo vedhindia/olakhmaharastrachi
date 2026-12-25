@@ -43,7 +43,6 @@ backend/uploads/
 !backend/uploads/superfine-besan.jpg
 !backend/uploads/low-oil-besan.jpg
 
-src/services/innofulfillTokens.json
 
 ```gitignore
 # Debug files
